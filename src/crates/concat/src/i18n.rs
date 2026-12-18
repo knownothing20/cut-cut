@@ -54,7 +54,7 @@ pub const ENGLISH: &str = "en";
 /// The locales the app ships, as `(code, file)`. `en.json` is the
 /// inventory - every key, with its English - which is what a translator
 /// starts a new file from, and what every language falls back to.
-pub(crate) const BUILT_IN: [(&str, &str); 26] = [
+pub(crate) const BUILT_IN: [(&str, &str); 27] = [
     ("en", include_str!("../locales/en.json")),
     ("ar", include_str!("../locales/ar.json")),
     ("az", include_str!("../locales/az.json")),
@@ -66,6 +66,7 @@ pub(crate) const BUILT_IN: [(&str, &str); 26] = [
     ("he", include_str!("../locales/he.json")),
     ("hi", include_str!("../locales/hi.json")),
     ("hr", include_str!("../locales/hr.json")),
+    ("hu", include_str!("../locales/hu.json")),
     ("id", include_str!("../locales/id.json")),
     ("it", include_str!("../locales/it.json")),
     ("ja", include_str!("../locales/ja.json")),
@@ -334,6 +335,40 @@ mod tests {
                     .collect();
                 assert!(missing.is_empty(), "{code}.json lacks {missing:?}");
             }
+        }
+    }
+
+    /// The words the window's Rust draws in menus, notices and new titles,
+    /// and the Media tab's empty line, are in the inventory with their
+    /// English, so every language can say them.
+    #[test]
+    fn the_window_s_own_words_are_in_the_inventory_in_english() {
+        let inventory = inventory();
+        for (key, english) in [
+            (
+                "mediaPane.dropToImport",
+                "Drop video and audio files anywhere in the window to import them.",
+            ),
+            ("studio.freezeFrame", "Freeze frame"),
+            ("studio.newTitle", "New title"),
+            (
+                "studio.parkPlayheadToFreeze",
+                "Park the playhead inside a picture clip to freeze",
+            ),
+            (
+                "studio.freezeTrackLocked",
+                "This track is locked. Unlock it to freeze a frame.",
+            ),
+            ("studio.sortAdded", "Sort by: Added"),
+            ("studio.sortName", "Sort by: Name"),
+            ("studio.sortType", "Sort by: Type"),
+            ("common.untitledProject", "Untitled project"),
+        ] {
+            assert_eq!(
+                inventory.get(key).map(String::as_str),
+                Some(english),
+                "{key}"
+            );
         }
     }
 

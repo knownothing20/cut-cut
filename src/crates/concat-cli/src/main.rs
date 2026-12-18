@@ -65,8 +65,8 @@ enum Command {
     },
 
     /// Serve the Concat API on a socket until the process is stopped:
-    /// JSON-RPC lines over TCP or a Unix socket, and gRPC in a build that
-    /// has it. With no address given, JSON-RPC on 127.0.0.1:7420. Every
+    /// JSON-RPC lines over TCP or a Unix socket. With no address given,
+    /// JSON-RPC on 127.0.0.1:7420. Every
     /// connection presents a token first; with none given, one is minted
     /// and printed with the addresses.
     Serve {
@@ -76,9 +76,6 @@ enum Command {
         /// A Unix socket path for JSON-RPC lines.
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// The TCP address for gRPC. Needs a build with the `grpc` feature.
-        #[arg(long)]
-        grpc: Option<SocketAddr>,
         /// The token every connection presents first. Minted when not
         /// given, and printed either way.
         #[arg(long, env = "CONCAT_API_TOKEN")]
@@ -117,6 +114,16 @@ enum Command {
         /// card's own moment - to look at a moving effect instant by instant.
         #[arg(long)]
         moment: Option<f64>,
+        /// A knob set over the card's own, as `key=value`, e.g.
+        /// `--set direction=2`: to look at each of a package's choices.
+        /// Repeatable.
+        #[arg(long = "set", value_parser = knob)]
+        set: Vec<(String, f64)>,
+        /// A folder of package folders to draw from as well as the
+        /// built-ins, read as the library's are: to look at a package
+        /// that is still being made, before it is anywhere the app reads.
+        #[arg(long, value_name = "DIR")]
+        packages: Option<PathBuf>,
     },
 
     /// Check effect packages before sharing them: load each folder the way
@@ -127,6 +134,11 @@ enum Command {
     Check {
         /// A package folder, or a folder of package folders.
         path: PathBuf,
+        /// The packages are made for the library, not a person's own: they
+        /// may be by `concat`, the author of the packages that ship with
+        /// the app.
+        #[arg(long)]
+        library: bool,
     },
 }
 
@@ -134,7 +146,51 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A crash names the module it happened in on standard error, as the
     // window's does; see concat-host's crash.rs.
     concat_host::crash::catch();
-    match Cli::parse().command {
+    // The engine's log on standard error, as the MCP server's: standard
+    // output stays the commands' answers, and a script's run says what the
+    // engine did - an export resumed, an encoder refused - where it used to
+    // say nothing. No file, so scripted runs never push the window's own
+    // logs out of the folder.
+    let _ = concat_host::logs::open_console(None);
+    // An export of its own API's, in a process of its own: started as
+    // `concat-cli --worker export` by the `api` and `serve` commands below,
+    // so a crash in the render is an `export.failed` for their caller and
+    // not their process gone (#762).
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(concat_worker::FLAG) {
+        // Ctrl+C at the terminal reaches every process it started. This one
+        // is stopped by its parent - asked to, or its pipe closed - at a
+        // frame's end, its files tidied; never by the key in mid-frame.
+        concat_host::interrupt::ignore();
+        let job = args.next().unwrap_or_default();
+        let table = [concat_worker::entry::<concat_host::export_apart::Export>()];
+        let status = concat_worker::serve(&table, &job);
+        // Its last lines, out to its caller before the process goes: the
+        // console writes them from a thread of its own.
+        log::logger().flush();
+        std::process::exit(status);
+    }
+    let command = Cli::parse().command;
+    if matches!(command, Command::Api { .. } | Command::Serve { .. })
+        && let Ok(program) = std::env::current_exe()
+    {
+        concat_host::export_apart::serve_from(program);
+    }
+    // The imported effects and looks, for the commands that draw an edit
+    // through the API: without them an edit that uses one exported without
+    // it. Without the window's shader trial, which needs its device.
+    if matches!(command, Command::Api { .. } | Command::Serve { .. })
+        && let Ok(dirs) = concat_host::AppDirs::locate()
+    {
+        let refused = concat_effects::Catalogue::install(
+            &dirs.effects(),
+            &concat_host::packs::effects(&dirs),
+        );
+        for error in refused.all() {
+            log::warn!("effects: a package was not loaded: {error}");
+        }
+    }
+    let ran = match command {
         Command::Probe { path } => probe(&path),
         Command::Render {
             input,
@@ -146,10 +202,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Serve {
             json,
             socket,
-            grpc,
             token,
             roots,
-        } => serve(json, socket, grpc, token, roots),
+        } => serve(json, socket, token, roots),
         Command::Preview {
             input,
             output,
@@ -158,9 +213,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             height,
             progress,
             moment,
-        } => preview(&input, &output, &effect, (width, height), progress, moment),
-        Command::Check { path } => check(&path),
-    }
+            set,
+            packages,
+        } => {
+            if let Some(folder) = &packages {
+                let dirs = concat_host::AppDirs::locate()?;
+                let refused = concat_effects::Catalogue::install(&dirs.effects(), folder);
+                for error in refused.all() {
+                    log::warn!("effects: a package was not loaded: {error}");
+                }
+            }
+            preview(
+                &input,
+                &output,
+                &effect,
+                (width, height),
+                progress,
+                moment,
+                &set,
+            )
+        }
+        Command::Check { path, library } => check(&path, library),
+    };
+    log::logger().flush();
+    ran
 }
 
 /// The stdin transport. Every line in is one call; every line out is one
@@ -203,21 +279,26 @@ fn emit(message: &Message) {
     let _ = out.flush();
 }
 
-/// The socket transports, until the process is stopped. Where they listen
-/// is printed, one line each, and then the token they take, so a script
-/// that started this knows where to connect and what to present.
+/// The socket transports, until the process is asked to end - Ctrl+C, a
+/// kill, the terminal closed - and then stopped in order: the callers'
+/// running jobs cancelled, each caller told how its ended, the renders'
+/// half-written files gone with them. A second request ends the process
+/// at once. Where they listen is printed, one line each, and then the
+/// token they take, so a script that started this knows where to connect
+/// and what to present.
 fn serve(
     json: Option<SocketAddr>,
     socket: Option<PathBuf>,
-    grpc: Option<SocketAddr>,
     token: Option<String>,
     roots: Vec<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
-    let nothing_asked = json.is_none() && socket.is_none() && grpc.is_none();
+    // Before anything listens, so a request to end that comes early is
+    // waited for like any other.
+    concat_host::interrupt::catch();
+    let nothing_asked = json.is_none() && socket.is_none();
     let config = concat_server::Config {
         json: json.or_else(|| nothing_asked.then(|| DEFAULT_JSON.parse().expect("an address"))),
         socket,
-        grpc,
         token,
         roots,
         // The listing is the window's: a server in a terminal prints its
@@ -238,9 +319,6 @@ fn serve(
             path.display()
         );
     }
-    if let Some(address) = server.grpc_addr() {
-        println!("Concat API {}: gRPC on {address}", concat_api::API_VERSION);
-    }
     println!(
         "Concat API {}: token {}",
         concat_api::API_VERSION,
@@ -260,9 +338,18 @@ fn serve(
                 .join(", ")
         }
     );
-    loop {
-        std::thread::park();
+    concat_host::interrupt::wait();
+    log::info!(
+        "serve: asked to end; stopping, with {} running jobs cancelled",
+        server.running_jobs()
+    );
+    if !server.stop_within(concat_server::STOP_PATIENCE) {
+        log::warn!(
+            "serve: still not wound down after {} s; ending anyway",
+            concat_server::STOP_PATIENCE.as_secs()
+        );
     }
+    Ok(())
 }
 
 /// Where `serve` listens when not told: loopback, on a port nothing else
@@ -278,6 +365,7 @@ fn preview(
     (width, height): (u32, u32),
     progress: Option<f64>,
     moment: Option<f64>,
+    set: &[(String, f64)],
 ) -> Result<(), Box<dyn Error>> {
     let catalogue = concat_effects::Catalogue::builtin();
     let mut package = catalogue
@@ -299,6 +387,12 @@ fn preview(
         }
         card.moment = Some(moment.max(0.0));
     }
+    for (key, value) in set {
+        if package.manifest.owner(key).is_none() {
+            return Err(format!("{effect} has no knob {key}").into());
+        }
+        card.params.insert(key.clone(), *value);
+    }
     package.manifest.card = Some(card);
     let card = concat_host::cards::Card::of(catalogue, &package, Path::new(""))
         .ok_or_else(|| format!("{effect} draws no picture to make a card of"))?;
@@ -310,10 +404,22 @@ fn preview(
     Ok(())
 }
 
+/// A `--set` argument, `key=value`.
+fn knob(text: &str) -> Result<(String, f64), String> {
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text}: a knob is set as key=value"))?;
+    let value = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|error| format!("{text}: {error}"))?;
+    Ok((key.trim().to_owned(), value))
+}
+
 /// Every package at `path` through the loader and its fixtures, one line
 /// per package and one per fault. The built-ins are what the ids are held
 /// against: a user package cannot take a name the window already knows.
-fn check(path: &Path) -> Result<(), Box<dyn Error>> {
+fn check(path: &Path, library: bool) -> Result<(), Box<dyn Error>> {
     let folders = if path.join("effect.toml").is_file() {
         vec![path.to_path_buf()]
     } else {
@@ -331,9 +437,9 @@ fn check(path: &Path) -> Result<(), Box<dyn Error>> {
     let mut failed = 0;
     let mut gpu = None;
     for folder in &folders {
-        let mut problems = concat_effects::Package::check_folder(folder, taken);
+        let mut problems = concat_effects::Package::check_folder_as(folder, taken, library);
         if problems.is_empty() {
-            problems = check_probes(folder, &mut gpu);
+            problems = check_probes(folder, library, &mut gpu);
         }
         if problems.is_empty() {
             println!("ok    {}", folder.display());
@@ -358,9 +464,14 @@ fn check(path: &Path) -> Result<(), Box<dyn Error>> {
 /// per probe that does not hold. The compositor is made on the first
 /// package that has any, and a machine that cannot make one says so as a
 /// fault: a probe that did not run has not passed.
-fn check_probes(folder: &Path, gpu: &mut Option<WgpuCompositor>) -> Vec<String> {
+fn check_probes(folder: &Path, library: bool, gpu: &mut Option<WgpuCompositor>) -> Vec<String> {
     // A folder that does not load was reported by `check_folder`.
-    let Ok(package) = concat_effects::Package::from_folder(folder) else {
+    let read = if library {
+        concat_effects::Package::from_library(folder)
+    } else {
+        concat_effects::Package::from_folder(folder)
+    };
+    let Ok(package) = read else {
         return Vec::new();
     };
     if package.probes.is_empty() {

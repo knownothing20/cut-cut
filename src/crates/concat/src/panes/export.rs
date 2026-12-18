@@ -13,11 +13,26 @@
 //! pane reads and asks things of but never reaches into for its own
 //! fields.
 
+use concat_core::Halt;
+use concat_doc::model::{ColorSpace, Frame};
 use concat_host::export::{self, ExportSpec};
 use concat_media::ColorRange;
 
+use crate::doc_view;
+
+/// The frame of the sequence showing, as an export of it is made; HD when
+/// nothing is showing.
+fn showing_frame(studio: &Studio) -> Frame {
+    doc_view::sequence(studio.doc()).map_or_else(Frame::hd, |sequence| sequence.frame.clone())
+}
+
+/// Whether a picture in this colour is HDR.
+fn is_hdr(color: &ColorSpace) -> bool {
+    matches!(color, ColorSpace::Hlg | ColorSpace::Pq)
+}
+
 use crate::format::{bytes, eta};
-use crate::host::{on_ui, spawn_long};
+use crate::host::{on_ui, spawn_export};
 use crate::i18n::{self, t, tf};
 use crate::panes::Msg;
 use crate::platform;
@@ -60,10 +75,7 @@ pub enum ExportMsg {
         stage: String,
     },
     /// The render's worker is done: the file written, or why not.
-    Finished(Result<String, String>),
-    /// The phone has moved the file to where it shows it - the path under
-    /// the phone's storage - or could not, and the file is where it was.
-    Published(Result<String, String>),
+    Finished(Result<String, Halt>),
 }
 
 /// The export sheet's state.
@@ -89,6 +101,13 @@ pub struct ExportPane {
     pub message: String,
     /// Where the finished file is, for Reveal.
     pub written: String,
+    /// How big the finished file came out, read off the disk: what the
+    /// sheet says was written, never its own estimate.
+    written_bytes: u64,
+    /// How richly the footage on the timeline was recorded, as the bits
+    /// H.264 would give each pixel of a frame to match it: the most of any
+    /// one file. Read as the sheet opens; nothing when none can be read.
+    footage_bpp: Option<f32>,
     /// When the render started, for a real ETA.
     started_at: Option<std::time::Instant>,
 }
@@ -98,14 +117,7 @@ impl Default for ExportPane {
         Self {
             open: false,
             name: "Untitled".into(),
-            // An iPhone's sandbox has no Movies the app may make, as it has
-            // no Desktop (#299); Documents is the folder Files shows, and a
-            // finished export goes on to Photos from there.
-            folder: home_folder(if cfg!(target_os = "ios") {
-                "Documents/Exports"
-            } else {
-                "Movies"
-            }),
+            folder: home_folder("Movies"),
             resolution: 2,
             rate: 0,
             custom: false,
@@ -118,6 +130,8 @@ impl Default for ExportPane {
             stage: String::new(),
             message: String::new(),
             written: String::new(),
+            written_bytes: 0,
+            footage_bpp: None,
             started_at: None,
         }
     }
@@ -135,9 +149,12 @@ impl ExportPane {
                 self.phase = ExportPhase::Idle;
                 self.message.clear();
                 // The timeline's own size: the one rung that can be picked;
-                // and its own rate, first on the rate list.
+                // and its own rate, first on the rate list. Destination
+                // folder is set when the project opens (#750 / #836): the
+                // project folder, or a Browse pick remembered for it.
                 self.resolution = Self::own_rung(studio);
                 self.rate = 0;
+                self.footage_bpp = footage_bpp(studio);
                 self.follow_canvas(studio);
             }
             ExportMsg::Close => self.open = false,
@@ -179,7 +196,19 @@ impl ExportPane {
                     },
                 );
             }
-            ExportMsg::FolderChosen(folder) => self.folder = folder,
+            ExportMsg::FolderChosen(folder) => {
+                self.folder = folder;
+                // Remember the Browse pick for this project so the next open
+                // uses it instead of the project folder (#836).
+                if let Some(session) = studio.session.as_ref() {
+                    let path = session.path().to_string();
+                    studio
+                        .prefs
+                        .export_folders
+                        .insert(path, self.folder.clone());
+                    studio.prefs.save(&studio.host.dirs);
+                }
+            }
             ExportMsg::Reveal => {
                 if !self.written.is_empty()
                     && let Err(error) = platform::reveal(&self.written)
@@ -209,31 +238,22 @@ impl ExportPane {
             ExportMsg::Finished(Ok(written)) => {
                 self.phase = ExportPhase::Done;
                 self.progress = 1.0;
-                self.written = written.clone();
-                // A phone moves the file to where its gallery shows it, and
-                // the sheet says "finished" once it is there.
-                let handed = platform::publish_export(written.into(), |result| {
-                    on_ui(move |studio, _, _| {
-                        studio.handle(Msg::Export(ExportMsg::Published(result)));
-                    });
-                });
-                if !handed {
-                    studio.notify(&t("export.exportFinished"), false);
-                }
-            }
-            ExportMsg::Published(Ok(path)) => {
-                self.written = path;
+                self.written_bytes = std::fs::metadata(&written).map_or(0, |meta| meta.len());
+                self.written = written;
                 studio.notify(&t("export.exportFinished"), false);
             }
-            ExportMsg::Published(Err(error)) => {
-                let folder = platform::published_folder().unwrap_or_default();
-                studio.notify(&tf("export.couldNotPublish", &[&folder, &error]), true);
-            }
-            ExportMsg::Finished(Err(error)) => {
-                if self.phase == ExportPhase::Idle {
-                    // Cancelled: the sheet already went back to idle.
-                    return;
+            // Cancelled: nothing to say. Asked for through the sheet, it
+            // already went back to idle; stopped any other way, it does
+            // so here rather than go on showing an export that has ended.
+            ExportMsg::Finished(Err(Halt::Cancelled)) => {
+                if self.phase == ExportPhase::Running {
+                    self.phase = ExportPhase::Idle;
+                    self.progress = 0.0;
                 }
+            }
+            // A failure is said whatever the sheet shows: Cancel pressed
+            // as an export was failing does not make its failure a cancel.
+            ExportMsg::Finished(Err(Halt::Failed(error))) => {
                 self.phase = ExportPhase::Failed;
                 self.message = error.clone();
                 studio.notify(&tf("export.exportFailed", &[&error]), true);
@@ -259,8 +279,8 @@ impl ExportPane {
     /// rate a project can be made at. A 25 fps cut used to export at 30
     /// unless someone noticed (audit 2026-10-04, #8).
     fn rates(studio: &Studio) -> Vec<(i64, i64)> {
-        let video = studio.project().active().video;
-        Self::rates_around((video.rate_num, video.rate_den.max(1)))
+        let rate = showing_frame(studio).rate;
+        Self::rates_around((i64::from(rate.num()), i64::from(rate.den()).max(1)))
     }
 
     /// [`ExportPane::rates`] for a timeline at `own`.
@@ -333,13 +353,18 @@ impl ExportPane {
     }
 
     /// The bitrate the file is written at, in kbps: the typed one, or the
-    /// one YouTube asks uploads at for the frame - 5 Mbps at 720p, 8 at
-    /// 1080p, 16 at 1440p and 40 at 4K, half again above 30 fps - which
-    /// every other platform takes too, less for HEVC and AV1, which spend
-    /// fewer bits on the same picture, and a quarter more at ten bits.
-    /// Rounded to half a megabit, as a person would say it. The
-    /// recommended one follows the frame, the rate and the codec until a
-    /// bitrate is typed.
+    /// recommended one, which follows the frame, the rate, the codec and
+    /// the footage until a bitrate is typed. Rounded to half a megabit,
+    /// as a person would say it.
+    ///
+    /// The recommended one is never less than what YouTube asks uploads
+    /// at for the frame - 5 Mbps at 720p, 8 at 1080p, 16 at 1440p and 40
+    /// at 4K, half again above 30 fps - which every other platform takes
+    /// too, less for HEVC and AV1, which spend fewer bits on the same
+    /// picture, and a quarter more at ten bits. Nor is it less than the
+    /// footage was recorded at, up to twice that: a phone's 1080p is
+    /// about 16 Mbps, and an export of it at 8 would throw half of it
+    /// away when nobody asked for a smaller file.
     pub fn target_kbps(&self, studio: &Studio) -> u32 {
         if self.custom {
             return self.bitrate;
@@ -347,21 +372,17 @@ impl ExportPane {
         let (width, height) = self.size(studio);
         let (num, den) = self.rate(studio);
         let fps = num as f32 / den.max(1) as f32;
-        let base = match width.min(height) {
-            0..=480 => 2_500.0,
-            481..=720 => 5_000.0,
-            721..=1080 => 8_000.0,
-            1081..=1440 => 16_000.0,
-            _ => 40_000.0,
-        };
-        let motion = if fps > 30.5 { 1.5 } else { 1.0 };
-        let deep = if self.deep(studio) { 1.25 } else { 1.0 };
-        let kbps = base * motion * self.codec(studio).size_factor() * deep;
-        ((kbps / 500.0).round() * 500.0).max(500.0) as u32
+        recommended_kbps(
+            (width, height),
+            fps,
+            self.codec(studio).size_factor() * if self.deep(studio) { 1.25 } else { 1.0 },
+            self.footage_bpp,
+        )
     }
 
-    /// The file's size, in bytes: the bitrate is an average the encoder
-    /// keeps to, so this is what is written, give or take.
+    /// The file's size, in bytes, before it is written: the bitrate is an
+    /// average the encoder holds to, and comes in under on footage too
+    /// calm to need it, so this is the most it should come to, about.
     pub fn size_bytes(&self, studio: &Studio) -> f32 {
         let video = self.target_kbps(studio) as f32 * 1000.0;
         (video + AUDIO_BPS) * studio.duration().max(1.0) / 8.0
@@ -376,7 +397,7 @@ impl ExportPane {
     fn follow_canvas(&mut self, studio: &Studio) {
         use concat_media::VideoCodec;
         let chosen = VideoCodec::ALL[self.codec.min(VideoCodec::ALL.len() - 1)];
-        let see_through = studio.timeline().video.canvas[3] < 255;
+        let see_through = showing_frame(studio).canvas.a < 255;
         let wanted = if see_through && !chosen.keeps_alpha() {
             [VideoCodec::ProRes4444, VideoCodec::Vp9Alpha]
                 .into_iter()
@@ -419,7 +440,7 @@ impl ExportPane {
         // An overlay that keeps its alpha is written SDR: the export
         // tone-maps an HDR timeline for it.
         !chosen.keeps_alpha()
-            && studio.timeline().video.color_space.is_hdr()
+            && is_hdr(&showing_frame(studio).color)
             && !self.sdr
             && deep.ten_bit_available()
             && writable(deep)
@@ -443,7 +464,7 @@ impl ExportPane {
         if studio.session.is_none() {
             return;
         }
-        if studio.timeline().clips.is_empty() {
+        if doc_view::items(studio.committed()).is_empty() {
             self.phase = ExportPhase::Failed;
             self.message = t("export.nothingTimelineExport");
             return;
@@ -503,7 +524,7 @@ impl ExportPane {
         // chosen - and the window goes on answering: hundreds of captions
         // are seconds of painting on a phone, and Android closes an app
         // whose window does not answer a touch for five.
-        let project = session.project().clone();
+        let project = session.document();
         let project_dir = std::path::PathBuf::from(session.path());
         let (width, height) = self.size(studio);
         let (num, den) = self.rate(studio);
@@ -518,16 +539,65 @@ impl ExportPane {
         self.written.clear();
         self.started_at = Some(std::time::Instant::now());
 
-        spawn_long(
+        spawn_export(
             move || {
                 let job = job;
                 let cancel = job.cancel_flag();
                 let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+                let mut report = |progress: export::Progress| {
+                    let fraction = if progress.total > 0 {
+                        progress.frame as f32 / progress.total as f32
+                    } else {
+                        0.0
+                    };
+                    let stage = match progress.stage {
+                        "rendering" => t("export.renderingVideo"),
+                        concat_export::RENDERING_IN_SOFTWARE => t("export.renderingInSoftware"),
+                        "mixing audio" => t("export.mixingAudio"),
+                        "muxing" => t("export.finalisingFile"),
+                        other => other.to_owned(),
+                    };
+                    on_ui(move |studio, _, _| {
+                        studio.handle(Msg::Export(ExportMsg::Progress { fraction, stage }));
+                    });
+                };
+                // In a process of its own, on a device of its own, where
+                // the machine can start one: a driver, decoder or encoder
+                // that crashes there costs the export, and never the
+                // editor (#868, #824); a crash in the driver costs one
+                // try, drawn again on the CPU (#762). The
+                // titles are painted there too. Where no helper starts - a
+                // sandbox that forbids it - or when CONCAT_EXPORT_IN_PROCESS
+                // is set, the export runs here.
+                if std::env::var_os("CONCAT_EXPORT_IN_PROCESS").is_none()
+                    && let Ok(program) = std::env::current_exe()
+                {
+                    let apart = concat_host::export_apart::Order::new(
+                        &project,
+                        project_dir.clone(),
+                        &spec,
+                        width,
+                        height,
+                        num,
+                        den,
+                    );
+                    // The monitor's idle decoders let go first, as below:
+                    // the chip has few decoder sessions, and the helper's
+                    // own decoders need them.
+                    concat_host::scheduler()
+                        .pool()
+                        .close_idle(std::time::Duration::ZERO);
+                    if let Some(result) =
+                        concat_host::export_apart::run(&program, &apart, cancel, &mut report)
+                    {
+                        return result;
+                    }
+                }
                 // At the export's own frame, not the project's: a 4K export
                 // of an HD edit was its captions painted at HD and scaled
                 // up, soft. The API's export paints them so too.
                 let Some(titles) = titles.clips_unless(&project, width, height, cancel) else {
-                    return Err("export cancelled".to_owned());
+                    return Err(Halt::Cancelled);
                 };
                 let titles = titles.into_iter().map(|title| title.clip).collect();
                 let mut request = export::request_for(&project, &project_dir, &spec, titles);
@@ -548,7 +618,7 @@ impl ExportPane {
                     log::debug!("export: closed {closed} idle preview decoder(s) before starting");
                 }
                 if stopped() {
-                    return Err("export cancelled".to_owned());
+                    return Err(Halt::Cancelled);
                 }
                 // The export draws on the window's device - a sibling of the
                 // monitor's compositor - not on a second device opened
@@ -559,23 +629,7 @@ impl ExportPane {
                 // thread (#324); see `Monitor::off_thread`. None there or
                 // without a GPU, and the render then opens what it can.
                 let compositor = monitor.off_thread();
-                export::run_on(&request, compositor, cancel, |progress| {
-                    let fraction = if progress.total > 0 {
-                        progress.frame as f32 / progress.total as f32
-                    } else {
-                        0.0
-                    };
-                    let stage = match progress.stage {
-                        "rendering" => t("export.renderingVideo"),
-                        concat_export::RENDERING_IN_SOFTWARE => t("export.renderingInSoftware"),
-                        "mixing audio" => t("export.mixingAudio"),
-                        "muxing" => t("export.finalisingFile"),
-                        other => other.to_owned(),
-                    };
-                    on_ui(move |studio, _, _| {
-                        studio.handle(Msg::Export(ExportMsg::Progress { fraction, stage }));
-                    });
-                })
+                export::run_on(&request, compositor, cancel, &mut report)
             },
             |studio, _, _, result| studio.handle(Msg::Export(ExportMsg::Finished(result))),
         );
@@ -586,28 +640,23 @@ impl ExportPane {
         let (width, height) = self.size(studio);
         let (num, den) = self.rate(studio);
         let rate = num as f32 / den as f32;
-        let clips = studio.timeline().clips.len();
-        let titles = studio
-            .timeline()
-            .clips
+        let placed = doc_view::items(studio.doc());
+        let clips = placed.len();
+        let titles = placed
             .iter()
-            .filter(|clip| clip.kind == concat_project::model::ClipKind::Text)
+            .filter(|(_, item)| doc_view::title(item).is_some())
             .count();
+        let frame = showing_frame(studio);
         let container = self.codec(studio).container();
         ExportData {
             open: self.open,
             name: self.name.as_str().into(),
-            // Where the file ends up: on a phone, the folder its gallery
-            // shows, not the app's own that the export writes into.
             // The name as it will be written: trimmed, as `begin` trims it.
-            path: match platform::published_folder() {
-                Some(folder) => format!("{folder}/{}.{container}", self.name.trim()),
-                None => format!(
-                    "{}/{}.{container}",
-                    self.folder.trim_end_matches('/'),
-                    self.name.trim()
-                ),
-            }
+            path: format!(
+                "{}/{}.{container}",
+                self.folder.trim_end_matches('/'),
+                self.name.trim()
+            )
             .into(),
             format: format!("{width} × {height} · {rate:.2} fps").into(),
             duration: {
@@ -654,17 +703,17 @@ impl ExportPane {
             av1_encodable: writable(concat_media::VideoCodec::Av1),
             prores_encodable: writable(concat_media::VideoCodec::ProRes4444),
             vp9_alpha_encodable: writable(concat_media::VideoCodec::Vp9Alpha),
-            see_through: studio.timeline().video.canvas[3] < 255,
+            see_through: frame.canvas.a < 255,
             keeps_alpha: self.codec(studio).keeps_alpha(),
             rate_controlled: self.codec(studio).rate_controlled(),
             ten_bit: self.ten_bit,
-            hdr_timeline: studio.timeline().video.color_space.is_hdr(),
+            hdr_timeline: is_hdr(&frame.color),
             hdr: self.hdr(studio),
             deep_available: concat_media::VideoCodec::ALL
                 .iter()
                 .any(|codec| codec.ten_bit_available()),
-            hdr_label: match studio.timeline().video.color_space {
-                concat_project::model::ColorSpace::Pq => "HDR (PQ)",
+            hdr_label: match frame.color {
+                ColorSpace::Pq => "HDR (PQ)",
                 _ => "HDR (HLG)",
             }
             .into(),
@@ -680,8 +729,8 @@ impl ExportPane {
                 }
                 if self.hdr(studio) {
                     words.push(
-                        match studio.timeline().video.color_space {
-                            concat_project::model::ColorSpace::Pq => "PQ",
+                        match frame.color {
+                            ColorSpace::Pq => "PQ",
                             _ => "HLG",
                         }
                         .to_owned(),
@@ -711,10 +760,99 @@ impl ExportPane {
                 slint::SharedString::new()
             },
             message: self.message.as_str().into(),
-            done_size: bytes(self.size_bytes(studio)).into(),
+            done_size: bytes(self.written_bytes as f32).into(),
+            // The average the file came to, sound and all, over its
+            // length: what was written, to set beside what was asked.
+            done_mbps: if self.written_bytes > 0 {
+                format!(
+                    "{:.1}",
+                    self.written_bytes as f32 * 8.0 / studio.duration().max(0.001) / 1_000_000.0
+                )
+            } else {
+                String::new()
+            }
+            .into(),
             empty: clips == 0,
         }
     }
+}
+
+/// The bitrate recommended for a `size` frame at `fps`, in kbps, for a
+/// codec that spends `factor` of H.264's bits on the same picture: the
+/// upload rung for the frame, or the footage's own richness
+/// (`footage_bpp`, see [`footage_bpp`]) where that is more, up to twice
+/// the rung. Rounded to half a megabit.
+fn recommended_kbps(
+    (width, height): (u32, u32),
+    fps: f32,
+    factor: f32,
+    footage_bpp: Option<f32>,
+) -> u32 {
+    let rung = match width.min(height) {
+        0..=480 => 2_500.0,
+        481..=720 => 5_000.0,
+        721..=1080 => 8_000.0,
+        1081..=1440 => 16_000.0,
+        _ => 40_000.0,
+    };
+    let motion = if fps > 30.5 { 1.5 } else { 1.0 };
+    let upload = rung * motion * factor;
+    let footage = footage_bpp.map_or(0.0, |bpp| {
+        bpp * width as f32 * height as f32 * fps.max(1.0) * factor / 1000.0
+    });
+    let kbps = footage.min(upload * 2.0).max(upload);
+    ((kbps / 500.0).round() * 500.0).max(500.0) as u32
+}
+
+/// How many of H.264's bits a file in `codec` (as the probe names it)
+/// spends on a picture H.264 would: none for the intermediate and
+/// lossless codecs, whose rate says how they store a picture, not how
+/// much of one was kept, and for any it does not know.
+fn codec_factor(codec: &str) -> Option<f32> {
+    let codec = codec.to_ascii_lowercase();
+    if codec.contains("hevc") || codec.contains("265") {
+        Some(0.6)
+    } else if codec.contains("av1") {
+        Some(0.5)
+    } else if codec.contains("vp9") {
+        Some(0.8)
+    } else if codec.contains("h264") || codec.contains("avc") || codec.contains("vp8") {
+        Some(1.0)
+    } else if codec.contains("mpeg4") || codec.contains("mpeg2") {
+        Some(1.6)
+    } else {
+        None
+    }
+}
+
+/// The richest footage on the showing timeline, in H.264 bits per pixel
+/// of a frame: each moving picture's file size over its length, less
+/// its sound, over its pixels a second and its codec's factor. `None`
+/// when no file on it can be read so.
+fn footage_bpp(studio: &Studio) -> Option<f32> {
+    let doc = studio.doc();
+    let mut seen = std::collections::HashSet::new();
+    doc_view::items(doc)
+        .into_iter()
+        .filter_map(|(_, item)| doc_view::media_id(item))
+        .filter(|id| seen.insert(*id))
+        .filter_map(|id| {
+            let media = doc_view::media(doc, id)?;
+            if media.kind != concat_doc::model::MediaKind::Video || media.placeholder {
+                return None;
+            }
+            let factor = codec_factor(media.video_codec.as_deref()?)?;
+            let size = media.size?;
+            let fps = media.rate?.display_per_second() as f32;
+            let seconds = media.length?.dur().display_seconds() as f32;
+            let bytes = std::fs::metadata(&media.path).ok()?.len() as f32;
+            let sound = if media.has_sound { AUDIO_BPS } else { 0.0 };
+            let video = (bytes * 8.0 / seconds.max(0.1) - sound).max(0.0);
+            let pixels = size.width.get() as f32 * size.height.get() as f32 * fps.max(1.0);
+            Some(video / pixels / factor)
+        })
+        .filter(|bpp| bpp.is_finite() && *bpp > 0.0)
+        .reduce(f32::max)
 }
 
 /// Whether `codec` can be written here, as far as is known without
@@ -748,6 +886,39 @@ fn file_name(typed: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bitrate recommended never throws away footage nobody asked to
+    /// make smaller: a
+    /// phone's 1080p at about 16 Mbps exports at 16, not YouTube's 8; a
+    /// screen recording thinner than the rung gets the rung; and a
+    /// camera's rich file is held to twice the rung, not copied.
+    #[test]
+    fn the_recommended_bitrate_follows_the_footage() {
+        let hd = (1080, 1920);
+        assert_eq!(recommended_kbps(hd, 30.0, 1.0, None), 8_000);
+        // An iPhone's 1080p30 in H.264: about 16 Mbps, 0.26 bits a pixel.
+        let phone = 16_000_000.0 / (1080.0 * 1920.0 * 30.0);
+        assert_eq!(recommended_kbps(hd, 30.0, 1.0, Some(phone)), 16_000);
+        // The same written as HEVC asks HEVC's share of it.
+        assert_eq!(recommended_kbps(hd, 30.0, 0.6, Some(phone)), 9_500);
+        // A screen recording at 2 Mbps: the rung.
+        let screen = 2_000_000.0 / (1080.0 * 1920.0 * 30.0);
+        assert_eq!(recommended_kbps(hd, 30.0, 1.0, Some(screen)), 8_000);
+        // A camera's 100 Mbps: twice the rung, no more.
+        let camera = 100_000_000.0 / (1080.0 * 1920.0 * 30.0);
+        assert_eq!(recommended_kbps(hd, 30.0, 1.0, Some(camera)), 16_000);
+        // 4K footage exported at 1080p is matched per pixel, not per file.
+        let uhd = 44_000_000.0 / (3840.0 * 2160.0 * 30.0);
+        assert_eq!(recommended_kbps(hd, 30.0, 1.0, Some(uhd)), 11_000);
+    }
+
+    #[test]
+    fn codecs_are_weighed_by_what_they_keep() {
+        assert_eq!(codec_factor("h264"), Some(1.0));
+        assert_eq!(codec_factor("hevc"), Some(0.6));
+        assert_eq!(codec_factor("prores"), None);
+        assert_eq!(codec_factor("rawvideo"), None);
+    }
 
     /// A name is a file's or the export does not start: trimmed, never
     /// empty, never a path, and none of the characters Windows refuses.

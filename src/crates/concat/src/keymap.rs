@@ -89,6 +89,15 @@ pub const ACTIONS: &[Action] = &[
         id: "duplicate",
         defaults: &["ctrl+d"],
     },
+    // One clip's settings onto others: the chords other editors give it.
+    Action {
+        id: "copy-settings",
+        defaults: &["ctrl+alt+c"],
+    },
+    Action {
+        id: "paste-settings",
+        defaults: &["ctrl+alt+v"],
+    },
     Action {
         id: "split",
         defaults: &["ctrl+b"],
@@ -133,6 +142,11 @@ pub const ACTIONS: &[Action] = &[
         id: "pan",
         defaults: &["h"],
     },
+    // C: crop the picture selected, on the monitor.
+    Action {
+        id: "crop",
+        defaults: &["c"],
+    },
     // The view.
     Action {
         id: "snap",
@@ -141,6 +155,12 @@ pub const ACTIONS: &[Action] = &[
     Action {
         id: "preview-axis",
         defaults: &["s"],
+    },
+    // The full-screen preview, on the chord the phone-born editors use
+    // for it; plain F is Freeze here.
+    Action {
+        id: "preview-full",
+        defaults: &["ctrl+shift+f"],
     },
     Action {
         id: "zoom-in",
@@ -207,6 +227,8 @@ pub fn name(id: &str) -> String {
         "copy" => i18n::t("common.copy"),
         "paste" => i18n::t("studio.paste"),
         "duplicate" => i18n::t("studio.duplicate"),
+        "copy-settings" => i18n::t("studio.copySettings"),
+        "paste-settings" => i18n::t("studio.pasteSettings"),
         "split" => i18n::t("studio.splitAtPlayhead"),
         "delete" => i18n::t("common.delete"),
         "ripple-delete" => i18n::t("shortcuts.rippleDelete"),
@@ -216,8 +238,10 @@ pub fn name(id: &str) -> String {
         "split-tool" => i18n::t("shortcuts.splitTool"),
         "mute" => i18n::t("studio.mute"),
         "pan" => i18n::t("shortcuts.pan"),
+        "crop" => i18n::t("clipInspector.crop"),
         "snap" => i18n::t("common.snapToEdges"),
         "preview-axis" => i18n::t("shortcuts.previewAxis"),
+        "preview-full" => i18n::t("previewPane.fullScreen"),
         "zoom-in" => i18n::t("common.zoomIn"),
         "zoom-out" => i18n::t("common.zoomOut"),
         "play" => i18n::t("previewPane.play"),
@@ -338,7 +362,7 @@ pub fn reserved(chord: &str) -> bool {
     // Ctrl+O and Ctrl+W are the window's everywhere; the rest only hold
     // where their bindings are enabled — a Mac's menus and quit are the
     // system's own.
-    let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+    let apple = cfg!(target_os = "macos");
     matches!(chord, "ctrl+o" | "ctrl+w")
         || (!apple && matches!(chord, "ctrl+q" | "f10" | "alt+f" | "alt+e" | "alt+v"))
 }
@@ -747,7 +771,7 @@ mod tests {
         assert!(!reserved("w"));
         assert!(!reserved("ctrl+z"));
         assert!(!reserved("alt+m"));
-        if cfg!(not(any(target_os = "macos", target_os = "ios"))) {
+        if cfg!(not(target_os = "macos")) {
             assert!(reserved("f10"));
             assert!(reserved("alt+f"));
             assert!(reserved("ctrl+q"));

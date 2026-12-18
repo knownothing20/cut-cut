@@ -1,8 +1,8 @@
 param([switch]$Check, [switch]$BuildOnly, [switch]$Verify, [switch]$FromSource)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
-$release = '995b205492f2da908cc8aa8c83812008b10ae22f'
-$official = Join-Path $PSScriptRoot 'vendor\official'
+$release = '89a88f7bdb19fda43c32f4790b79d505e9cad68c'
+$installed = Join-Path $PSScriptRoot 'vendor\current'
 $head = git rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read the local checkout.' }
 $inputs = @('src', 'assets', 'models', 'scripts', 'android-native')
@@ -11,11 +11,13 @@ $diff = $LASTEXITCODE
 if ($diff -gt 1) { throw 'Cannot compare the checkout to the packaged release.' }
 $changes = git ls-files --others --exclude-standard -- @inputs
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect local changes.' }
-$useRelease = !$FromSource -and $diff -eq 0 -and !$changes -and (Test-Path "$official\concat.exe")
+$useRelease = !$FromSource -and $diff -eq 0 -and !$changes -and
+    (Test-Path -LiteralPath "$installed\concat.exe") -and
+    (Test-Path -LiteralPath "$installed\source.txt") -and
+    ((Get-Content -LiteralPath "$installed\source.txt" -Raw).Trim() -eq $release)
 if ($useRelease) {
-    $exe = Join-Path $official 'concat.exe'
-    Write-Host "Official v0.2.12 (matches local source): $exe"
-    if (!(Test-Path -LiteralPath $exe)) { throw 'Official application files are missing.' }
+    $exe = Join-Path $installed 'concat.exe'
+    Write-Host "cut-cut (matches $release): $exe"
 } else {
     Write-Host "Local source build (Cargo quick profile): $head"
     if (!$Check) {
@@ -56,6 +58,21 @@ if ($useRelease) {
         $env:LIB = "$vc\lib\x64;$sdk\Lib\$version\ucrt\x64;$sdk\Lib\$version\um\x64;$env:LIB"
         $env:INCLUDE = "$vc\include;$sdk\Include\$version\ucrt;$sdk\Include\$version\shared;$sdk\Include\$version\um;$sdk\Include\$version\winrt;$env:INCLUDE"
         $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'src\target'
+        $skia = Join-Path $PSScriptRoot 'vendor\dev\skia-binaries-30669978c3f39a73e8a7-x86_64-pc-windows-msvc-d3d-ganesh-gl-jpegd-jpege-pdf.tar.gz'
+        if (!$env:SKIA_BINARIES_URL -and (Test-Path -LiteralPath $skia) -and
+            ((Get-Content -Raw 'src\Cargo.lock') -match 'name = "skia-bindings"\s+version = "0\.157\.0"') -and
+            ((Get-FileHash -LiteralPath $skia).Hash -eq '5428b8b4b9eadf5fa583d1d583d07e137e239500248531d5366857ee065576d5')) {
+            $env:SKIA_BINARIES_URL = 'file://' + $skia.Replace('\','/')
+        }
+        # Respect a selected toolchain. Use the local stable MSVC toolchain
+        # when the upstream pin would trigger a download on desktop launch.
+        if (!$env:RUSTUP_TOOLCHAIN -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $pin = (Select-String -Path 'src\rust-toolchain.toml' -Pattern '^channel = "([^"]+)"').Matches[0].Groups[1].Value
+            $available = rustup toolchain list
+            if (!($available -like "$pin-x86_64-pc-windows-msvc*") -and ($available -like 'stable-x86_64-pc-windows-msvc*')) {
+                $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+            }
+        }
         Push-Location src
         try {
             cargo build --locked --profile quick -p concat

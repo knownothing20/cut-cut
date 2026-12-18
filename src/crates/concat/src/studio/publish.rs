@@ -44,6 +44,18 @@ impl Studio {
             }
         };
         let editor = app.global::<Editor>();
+        sync(
+            &models.templates,
+            self.saved_templates
+                .iter()
+                .map(|template| TemplateCardData {
+                    path: template.path.clone().into(),
+                    name: template.name.clone().into(),
+                    dimensions: format!("{} × {}", template.width, template.height).into(),
+                })
+                .collect(),
+        );
+        editor.set_templates(ModelRc::from(Rc::clone(&models.templates)));
         editor.set_keys_undo(hint("undo").into());
         editor.set_keys_redo(hint("redo").into());
         editor.set_keys_split(hint("split").into());
@@ -55,6 +67,171 @@ impl Studio {
         self.publish_lanes(app, models);
         self.publish_chrome(app, models);
         self.publish_dock(app, models);
+    }
+
+    /// The Transcript page: its lines when they were laid out again, and
+    /// what its buttons would do.
+    pub(super) fn publish_transcript(&self, app: &App, models: &Models) {
+        use crate::panes::transcript::{Piece, Stage, best_model, fetched};
+        use crate::ui::{
+            Transcript, TranscriptKind, TranscriptLineData, TranscriptStage, TranscriptWordData,
+        };
+        let pane = &self.transcript;
+        if !pane.shown {
+            return;
+        }
+        let page = app.global::<Transcript>();
+        let length = |seconds: f64| SharedString::from(format!("{seconds:.1} s"));
+        let clock = |at: concat_doc::Tick| -> SharedString {
+            let at = doc_view::secs(at).max(0.0) as u64;
+            if at >= 3600 {
+                format!("{}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60)
+            } else {
+                format!("{}:{:02}", at / 60, at % 60)
+            }
+            .into()
+        };
+        let held = &mut *models.transcript_rows.borrow_mut();
+        if held.0 != pane.laid {
+            let line = |row: &crate::panes::transcript::Row| {
+                let words: Vec<TranscriptWordData> = row
+                    .pieces
+                    .iter()
+                    .map(|piece| match piece {
+                        Piece::Said(word) => TranscriptWordData {
+                            text: word.text.as_str().into(),
+                            kind: match word.filler {
+                                _ if word.text.is_empty() => TranscriptKind::Sound,
+                                Some(_) => TranscriptKind::Filler,
+                                None => TranscriptKind::Word,
+                            },
+                        },
+                        Piece::Pause((from, to)) => TranscriptWordData {
+                            text: length(concat_footage::edits::seconds(*to - *from)),
+                            kind: TranscriptKind::Pause,
+                        },
+                    })
+                    .collect();
+                TranscriptLineData {
+                    time: clock(row.at),
+                    words: ModelRc::from(Rc::new(VecModel::from(words))),
+                }
+            };
+            // A line that did not change keeps its words: the page stays
+            // where it was scrolled to as the text is cut.
+            let lines = &models.transcript_lines;
+            for (index, row) in pane.rows.iter().enumerate() {
+                if index >= lines.row_count() {
+                    lines.push(line(row));
+                } else if held.1.get(index) != Some(row) {
+                    lines.set_row_data(index, line(row));
+                }
+            }
+            while lines.row_count() > pane.rows.len() {
+                lines.remove(lines.row_count() - 1);
+            }
+            *held = (pane.laid, pane.rows.clone());
+        }
+        let stage = pane.stage(self);
+        page.set_stage(match stage {
+            Stage::Silent => TranscriptStage::Silent,
+            Stage::Looking => TranscriptStage::Looking,
+            Stage::NoModel => TranscriptStage::NoModel,
+            Stage::Fetching => TranscriptStage::Fetching,
+            Stage::Ready => TranscriptStage::Ready,
+            Stage::Listening => TranscriptStage::Listening,
+            Stage::Heard => TranscriptStage::Heard,
+        });
+        let (done, next) = match stage {
+            Stage::Fetching => {
+                let part = fetched(self).unwrap_or(0.0);
+                (part, part)
+            }
+            _ => pane.progress,
+        };
+        page.set_progress(done);
+        page.set_ceiling(next);
+        page.set_message(pane.message.as_str().into());
+        if stage == Stage::NoModel {
+            let id = best_model(self);
+            let size = self
+                .settings
+                .transcribers
+                .iter()
+                .find(|model| model.id == id)
+                .map_or(0.0, |model| model.megabytes);
+            page.set_download_size(format!("{size:.0}").into());
+        }
+        page.set_language(crate::panes::captions::language_row(
+            self.prefs.caption_language.as_deref(),
+        ) as i32);
+        let (count, time) = pane.pauses();
+        page.set_pauses(count as i32);
+        page.set_pauses_time(length(time));
+        page.set_shortest(pane.shortest() as f32);
+        let (count, time) = pane.fillers();
+        page.set_fillers(count as i32);
+        page.set_fillers_time(length(time));
+        let counts = pane.counts.map(|count| count as i32);
+        if !page.get_counts().iter().eq(counts) {
+            page.set_counts(ModelRc::from(counts));
+        }
+        if !page.get_kinds().iter().eq(pane.kinds) {
+            page.set_kinds(ModelRc::from(pane.kinds));
+        }
+        match pane.selected_range() {
+            Some(((from_line, from_word), (to_line, to_word))) => {
+                page.set_from_line(from_line as i32);
+                page.set_from_word(from_word as i32);
+                page.set_to_line(to_line as i32);
+                page.set_to_word(to_word as i32);
+                page.set_selected_time(length(pane.saving));
+            }
+            None => page.set_from_line(-1),
+        }
+        let shorts: Vec<crate::ui::TranscriptShortData> = pane
+            .shorts
+            .iter()
+            .map(|short| crate::ui::TranscriptShortData {
+                title: short.title.as_str().into(),
+                time: clock(short.from),
+                length: length(concat_footage::edits::seconds(short.to - short.from)),
+            })
+            .collect();
+        super::sync(&models.transcript_shorts, shorts);
+        page.set_turned(pane.turned);
+        page.set_short_length(pane.short_length as i32);
+        page.set_short_frame(pane.short_frame as i32);
+        page.set_short_captions(pane.short_captions);
+        page.set_framing(pane.framing().is_some());
+        page.set_framed(pane.framing().unwrap_or(0.0));
+        let (find, finds) = pane
+            .find_of()
+            .map_or((-1, 0), |(at, count)| (at as i32, count as i32));
+        page.set_find(find);
+        page.set_finds(finds);
+    }
+
+    /// The word the Transcript page lights: the one being said.
+    fn publish_spoken(&self, app: &App) {
+        if !self.transcript.shown {
+            return;
+        }
+        let page = app.global::<crate::ui::Transcript>();
+        let (line, word) = self
+            .transcript
+            // What begins within the frame shown is in it.
+            .playing(self.playhead + 1.0 / self.frame_rate().max(1.0))
+            .map_or((-1, -1), |(line, word)| (line as i32, word as i32));
+        page.set_playing_line(line);
+        page.set_playing_word(word);
+    }
+
+    /// The bin's cards and nothing else: what the scrub copies' progress
+    /// needs redrawn while they are written, without the lanes and the
+    /// rest of the window a whole publish would rebuild twice a second.
+    pub fn publish_bin(&self, models: &Models) {
+        super::sync(&models.media, self.media.rows(self));
     }
 
     /// The project's saved state and the toast, and nothing else: what a
@@ -93,10 +270,17 @@ impl Studio {
         self.remember_layout_soon();
     }
 
+    /// Keeps the interface size picked on the Scale row, `None` for the
+    /// display's own, and writes the settings at once.
+    pub fn remember_size(&mut self, percent: Option<u32>) {
+        self.prefs.ui_scale = percent;
+        self.prefs.save(&self.host.dirs);
+    }
+
     /// Saves the layout a moment after the last change: a gutter drag or a
     /// window resize arrives as a stream, and the file is written once.
     pub fn remember_layout_soon(&self) {
-        if !self.prefs.remembers_layout() || self.meters.phone {
+        if !self.prefs.remembers_layout() {
             return;
         }
         self.layout_timer.start(
@@ -111,11 +295,10 @@ impl Studio {
     }
 
     /// Writes the docks and the window's size into the settings, when they
-    /// changed and Settings > General says to remember them. A phone's
-    /// shell has no dock to keep.
+    /// changed and Settings > General says to remember them.
     pub fn save_layout(&mut self, window: &slint::Window) {
         self.layout_timer.stop();
-        if !self.prefs.remembers_layout() || self.meters.phone {
+        if !self.prefs.remembers_layout() {
             return;
         }
         let (wide, compact) = if self.compact {
@@ -141,33 +324,39 @@ impl Studio {
         }
     }
 
-    /// The window is a phone's: the lanes keep the playhead at their middle
-    /// and glide under it. See `platform::phone` and `TimelinePane::centred`.
-    pub fn set_phone(&mut self, phone: bool) {
-        // A phone's Filters and Transitions sheets open on every shelf at
-        // once, under their All pill; a desk's strip starts on the first.
-        if phone {
-            self.library[0].group = -1;
-            self.library[3].group = -1;
-        }
-        self.lanes.centred = phone;
-        self.meters.phone = phone;
-        let playhead = self.playhead;
-        self.lanes.recentre(playhead);
-    }
-
     /// Shows the compact dock, or the wide one, keeping whichever is put
     /// away whole; see `COMPACT_WIDTH`.
     pub fn set_compact(&mut self, compact: bool) {
         if compact != self.compact {
             std::mem::swap(&mut self.dock, &mut self.dock_aside);
             self.compact = compact;
+            // Text to speech moves with the window: open in the wide dock,
+            // it is the compact one's sheet, and a sheet open as the window
+            // widens becomes its pane - or, closed meanwhile, its pane goes.
+            if compact {
+                self.speech_docked = self.dock.contains(crate::ui::PaneKind::Speech);
+            } else {
+                self.speech_to_dock();
+            }
         }
+    }
+
+    /// Whether the monitor has the whole window: the full-screen preview,
+    /// which only an open project has.
+    pub fn preview_full(&self) -> bool {
+        self.preview_full && !self.on_start
     }
 
     pub fn dock_layout(&self) -> DockLayout {
         let mut out = DockLayout::default();
         let (width, height) = self.workspace;
+        // The full-screen preview: one seat, the monitor's, edge to edge,
+        // whatever the arrangement is - which is left as it was, panes,
+        // ratios and all, for when the preview gives the window back. A
+        // monitor is seated even where the arrangement has none.
+        if self.preview_full() {
+            return crate::dock::alone(crate::ui::PaneKind::Preview, width, height);
+        }
         if width > SEAT_GAP * 2.0 && height > SEAT_GAP * 2.0 {
             lay_out(
                 &self.dock,
@@ -211,37 +400,50 @@ impl Studio {
         editor.set_beats_note(beats.note.into());
         editor.set_beats_on(beats.on);
         editor.set_beats_marks(beats.marks);
-        let project = self.project();
+        let doc = self.doc();
         sync(
             &models.tabs,
-            project
-                .timelines
+            doc.view
+                .tabs
                 .iter()
-                .map(|timeline| TimelineTabData {
-                    id: timeline.id.as_str().into(),
-                    name: timeline.name.as_str().into(),
+                .filter_map(|id| Some((*id, doc.sequences.get(*id)?)))
+                .map(|(id, sequence)| TimelineTabData {
+                    id: doc_view::text(id),
+                    name: sequence.name.as_str().into(),
                 })
                 .collect(),
         );
 
-        let timeline = self.timeline();
         let mut top = 0.0;
         sync(
             &models.tracks,
-            timeline
-                .tracks
-                .iter()
+            doc_view::lanes(doc)
+                .into_iter()
                 .rev()
-                .map(|lane| {
-                    let height = self.lane_height(lane);
+                .filter_map(|id| Some((id, doc_view::lane(doc, id)?)))
+                .map(|(id, lane)| {
+                    let height = self.lane_height(id);
+                    let key = id.to_string();
+                    // Eye drops picture from the composite. Enable it when the
+                    // lane has any picture, when it is empty, or when it is
+                    // already hidden (so picture can be brought back). Dim
+                    // only on a visible lane that holds only audio / sound
+                    // layers (#833); the slot stays so header columns align.
+                    let mut on = doc_view::on_lane(doc, id).peekable();
+                    let empty = on.peek().is_none();
+                    let pictured = on.any(|(_, clip)| {
+                        !matches!(self.kind(clip), Kind::Audio | Kind::SoundLayer)
+                    });
+                    let shows_eye = !lane.visible || pictured || empty;
                     let row = TrackData {
-                        id: lane.id.as_str().into(),
+                        id: key.as_str().into(),
                         visible: lane.visible,
                         muted: lane.muted,
-                        locked: self.locked(&lane.id),
-                        size: self.lane_size(&lane.id),
+                        locked: self.locked(&key),
+                        size: self.lane_size(&key),
                         height,
                         top,
+                        shows_eye,
                     };
                     top += height;
                     row
@@ -252,49 +454,50 @@ impl Studio {
         // Only the clips near the view: what the lanes show plus a screen
         // either side; see `TimelinePane::published_span`.
         let span = self.lanes.published_span();
+        let picked = self
+            .selected_transition()
+            .is_some()
+            .then(|| self.transition_selected.clone())
+            .flatten();
         sync(
             &models.clips,
-            timeline
-                .clips
-                .iter()
-                .filter(|clip| {
+            self.clips()
+                .into_iter()
+                .filter(|(_, clip)| {
                     crate::panes::timeline::TimelinePane::shows(
                         span,
-                        clip.start as f32,
-                        clip.duration as f32,
+                        doc_view::start_s(clip) as f32,
+                        doc_view::len_s(clip) as f32,
                     )
                 })
-                .map(|clip| {
-                    let wave =
-                        if matches!(clip.kind, model::ClipKind::Audio | model::ClipKind::Video) {
-                            self.wave(clip)
-                        } else {
-                            Default::default()
-                        };
+                .map(|(id, clip)| {
+                    let kind = self.kind(clip);
+                    let wave = if matches!(kind, Kind::Audio | Kind::Video) {
+                        self.wave(clip)
+                    } else {
+                        Default::default()
+                    };
                     let marks = self.beat_marks(clip);
                     ClipData {
-                        id: clip.id.as_str().into(),
+                        id: id.as_str().into(),
                         name: clip.name.as_str().into(),
-                        kind: kind_of(clip),
-                        row: self.row_of(&clip.track_id),
-                        start: clip.start as f32,
-                        duration: clip.duration as f32,
-                        selected: self.selection.iter().any(|id| id == &clip.id),
-                        transition_selected: self
-                            .selected_transition()
-                            .is_some_and(|picked| picked.id == clip.id),
-                        fx: clip.video_effects.iter().any(|effect| effect.enabled),
+                        kind: kind_of(doc, clip),
+                        row: self.row_of_lane(clip.lane),
+                        start: doc_view::start_s(clip) as f32,
+                        duration: doc_view::len_s(clip) as f32,
+                        selected: self.selection.contains(&id),
+                        transition_selected: picked.as_deref() == Some(id.as_str()),
+                        fx: doc_view::chain(&clip.effects)
+                            .iter()
+                            .any(|effect| effect.enabled),
                         transition_duration: clip
-                            .transition_in
+                            .cut_in
                             .as_ref()
-                            .map(|transition| transition.duration as f32)
-                            .unwrap_or(0.0),
-                        fade_in: clip.fade_in as f32,
-                        fade_out: clip.fade_out as f32,
-                        volume: clip.volume as f32,
-                        text_body: clip
-                            .text
-                            .as_ref()
+                            .map_or(0.0, |cut| doc_view::len_secs(cut.len) as f32),
+                        fade_in: doc_view::dur_secs(clip.sound.fade_in) as f32,
+                        fade_out: doc_view::dur_secs(clip.sound.fade_out) as f32,
+                        volume: clip.sound.volume.value as f32,
+                        text_body: doc_view::title(clip)
                             .map(|text| text.content.as_str())
                             .unwrap_or_default()
                             .into(),
@@ -311,18 +514,18 @@ impl Studio {
         );
 
         // What is under the playhead. The topmost picture wins, the way the
-        // compositor stacks them.
-        let playhead = f64::from(self.playhead);
-        let showing = timeline
-            .clips
-            .iter()
-            .filter(|clip| {
-                (clip.kind.is_visual()
-                    || matches!(clip.kind, model::ClipKind::Text | model::ClipKind::Shape))
+        // compositor stacks them: the lanes come bottom first, so the last
+        // one found.
+        let playhead = doc_view::tick(f64::from(self.playhead));
+        let showing = doc_view::items(doc)
+            .into_iter()
+            .filter(|(_, clip)| {
+                self.kind(clip).is_visual()
                     && clip.start <= playhead
-                    && playhead < clip.start + clip.duration
+                    && playhead < doc_view::end(clip)
             })
-            .max_by_key(|clip| -self.row_of(&clip.track_id));
+            .map(|(_, clip)| clip)
+            .last();
         // A picture from the bin on the monitor is shown whatever is under
         // the timeline's playhead: in a new project there is nothing, and
         // its frame was decoded and then hidden (#464).
@@ -331,7 +534,9 @@ impl Studio {
             .as_ref()
             .filter(|source| source.kind != model::MediaKind::Audio);
         editor.set_has_picture(source.is_some() || showing.is_some());
-        editor.set_see_through(self.project().active().video.canvas[3] < 255);
+        editor.set_see_through(
+            doc_view::sequence(doc).is_some_and(|sequence| sequence.frame.canvas.a < 255),
+        );
         editor.set_preview_clip_name(
             source
                 .map(|source| source.name.as_str())
@@ -396,15 +601,21 @@ impl Studio {
             self.key_editor_rows(),
             same_key_row,
         );
+        // How far into the selected clip the playhead is, 0 to 1 of it.
         app.global::<KeyEditor>().set_at(
             self.sole_selection()
                 .and_then(|id| self.clip(&id))
-                .map_or(0.0, |clip| place_in(clip, self.playhead) as f32),
+                .map_or(0.0, |clip| {
+                    let at = doc_view::content_at(clip, doc_view::tick(f64::from(self.playhead)));
+                    doc_view::share_of(clip, at) as f32
+                }),
         );
-        self.publish_speed_ramp(app, models);
         let rows = self.key_rows();
         keys.set_available(!rows.is_empty());
         sync(&models.key_rows, rows);
+        // The Speed tab's curve: its line follows every edit, and its
+        // playhead line every scrub.
+        self.publish_speed_ramp(app, models);
         let fonts = Some(self.fonts_fingerprint());
         let searched = Some({
             use std::hash::{Hash, Hasher};
@@ -431,16 +642,19 @@ impl Studio {
             );
         }
         editor.set_inspector_jump_token(self.inspector_jump.0);
+        editor.set_words_edit_token(self.words_edit);
         editor.set_library_audition(self.audition_of().unwrap_or("").into());
         editor.set_inspector_jump_tab(self.inspector_jump.1.into());
         editor.set_inspector_jump_section(self.inspector_jump.2.into());
-        let active = project
-            .timelines
+        let active = doc
+            .view
+            .tabs
             .iter()
-            .position(|timeline| timeline.id == project.active_timeline_id)
+            .position(|id| Some(*id) == doc_view::showing(doc))
             .unwrap_or(0);
         editor.set_timeline_current_tab(active as i32);
         editor.set_playhead(self.playhead);
+        self.publish_spoken(app);
         sync(&models.key_marks, self.key_marks());
         editor.set_scroll_left(self.lanes.scroll_left);
         editor.set_seconds_per_pixel(self.lanes.seconds_per_pixel);
@@ -448,10 +662,16 @@ impl Studio {
         editor.set_frame_rate(self.frame_rate());
         editor.set_tool(self.lanes.tool);
         editor.set_snap(self.lanes.snap);
+        editor.set_playhead_snap(self.prefs.playhead_snaps());
         editor.set_magnetic(self.prefs.magnetic());
-        editor.set_linkage(self.timeline().linkage);
+        editor.set_linkage(doc_view::sequence(doc).is_some_and(|sequence| sequence.linkage));
         editor.set_trim_follow(self.prefs.trim_follow);
         editor.set_meters_shown(self.prefs.meters_shown());
+        editor.set_click_moves_playhead(self.prefs.click_moves_playhead());
+        editor.set_preview_full(self.preview_full());
+        editor.set_stage_cropping(self.cropping().is_some());
+        editor.set_stage_croppable(self.croppable());
+        editor.set_stage_crop_shape(self.crop_shape as i32);
         editor.set_preview_axis(self.prefs.preview_axis);
         editor.set_preview_axis_audio(self.prefs.preview_axis_audio);
         editor.set_pan_mode(self.lanes.pan_mode);
@@ -471,61 +691,54 @@ impl Studio {
         editor.set_picture_selected(picture_selected);
         editor.set_freezable(freezable);
         editor.set_reversible(reversible);
-        editor.set_merge_label(self.merge_label().into());
         editor.set_merge_blocked_because(match self.merge_blocked() {
             Some(reason) => reason.into(),
             None => SharedString::new(),
         });
+        editor.set_merge_label(self.merge_label().into());
 
         // The selected clip's chains, as the inspector's two stacks.
-        let (video, audio) = match self.sole_selection().and_then(|id| self.clip(&id)) {
-            Some(clip) => (
-                clip.video_effects
-                    .iter()
-                    .enumerate()
-                    .map(|(index, effect)| EffectData {
-                        id: index as i32 + 1,
-                        name: label_of(&effect.id).into(),
-                        audio: false,
-                    })
-                    .collect(),
-                clip.filters
-                    .iter()
-                    .enumerate()
-                    .map(|(index, filter)| EffectData {
-                        id: index as i32 + 1000,
-                        name: label_of(&filter.id).into(),
-                        audio: true,
-                    })
-                    .collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
+        let sole = self.sole_selection();
+        let clip = sole.as_deref().and_then(|id| self.clip(id));
+        let effects = clip.map_or_else(Vec::new, |clip| doc_view::chain(&clip.effects));
+        let filters = clip.map_or_else(Vec::new, |clip| doc_view::chain(&clip.filters));
+        let kind = clip.map(|clip| self.kind(clip));
+        let video: Vec<EffectData> = effects
+            .iter()
+            .enumerate()
+            .map(|(index, effect)| EffectData {
+                id: index as i32 + 1,
+                name: label_of(&effect.package).into(),
+                audio: false,
+            })
+            .collect();
+        let audio: Vec<EffectData> = filters
+            .iter()
+            .enumerate()
+            .map(|(index, filter)| EffectData {
+                id: index as i32 + 1000,
+                name: label_of(&filter.package).into(),
+                audio: true,
+            })
+            .collect();
         sync(&models.video_effects, video);
         sync(&models.audio_effects, audio);
 
         // The same chains as the inspector's stacks see them: a row per
         // link and a row per knob, from the catalogue's manifests.
-        let (visual, visual_params, sound, sound_params) =
-            match self.sole_selection().and_then(|id| self.clip(&id)) {
-                Some(clip) => {
-                    let (visual, visual_params) = chain_rows(&clip.video_effects);
-                    let (sound, sound_params) = chain_rows(&clip.filters);
-                    (visual, visual_params, sound, sound_params)
-                }
-                None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            };
+        let (visual, visual_params) = chain_rows(&effects);
+        let (sound, sound_params) = chain_rows(&filters);
         sync(&models.applied_visual, visual);
         sync(&models.visual_params, visual_params);
         sync(
             &models.visual_colours,
-            match self.sole_selection().and_then(|id| self.clip(&id)) {
-                Some(clip) => chain_colours(
-                    &clip.video_effects,
-                    picks_colour(clip.kind),
+            match kind {
+                Some(kind) => chain_colours(
+                    &effects,
+                    picks_colour(kind),
                     self.picking
                         .as_ref()
-                        .filter(|pick| pick.clip == clip.id)
+                        .filter(|pick| Some(pick.clip.as_str()) == sole.as_deref())
                         .map(|pick| (pick.entry, pick.key.as_str())),
                 ),
                 None => Vec::new(),
@@ -533,36 +746,32 @@ impl Studio {
         );
         sync_with(
             &models.visual_choices,
-            match self.sole_selection().and_then(|id| self.clip(&id)) {
-                Some(clip) => chain_choices(&clip.video_effects),
-                None => Vec::new(),
-            },
+            chain_choices(&effects),
             same_chain_choice,
         );
         sync(&models.applied_audio, sound);
         sync(&models.audio_params, sound_params);
+        let graded_clip = kind.is_some_and(graded);
         sync(
             &models.adjust_params,
-            match self.sole_selection().and_then(|id| self.clip(&id)) {
-                Some(clip) if graded(clip.kind) => {
-                    adjust_rows(&clip.video_effects, self.key_point().map(|(_, at)| at))
-                }
-                _ => Vec::new(),
+            if graded_clip {
+                adjust_rows(&effects, self.key_point().map(|(_, at)| at))
+            } else {
+                Vec::new()
             },
         );
 
         // The wheels and curves: the chain's by link, the colour panel's
         // keyable at the playhead. Each curve's points go into the model
         // kept for it.
-        let clip = self.sole_selection().and_then(|id| self.clip(&id));
-        let (visual_wheels, visual_curves) =
-            clip.map_or_else(Default::default, |clip| chain_grading(&clip.video_effects));
-        let (adjust_wheels, adjust_curves) = match (clip, Catalogue::builtin().get(ADJUST_ID)) {
-            (Some(clip), Some(package)) if graded(clip.kind) => grading_rows(
+        let (visual_wheels, visual_curves) = chain_grading(&effects);
+        let (adjust_wheels, adjust_curves) = match Catalogue::builtin().get(ADJUST_ID) {
+            Some(package) if graded_clip => grading_rows(
                 package,
-                clip.video_effects
+                effects
                     .iter()
-                    .find(|entry| entry.id == ADJUST_ID),
+                    .copied()
+                    .find(|entry| entry.package == ADJUST_ID),
                 -1,
                 Some(self.key_point().map(|(_, at)| at)),
             ),

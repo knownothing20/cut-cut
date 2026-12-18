@@ -90,6 +90,8 @@ export struct ExportData {
     /// why it failed, when it did
     message: string,
     done-size: string,
+    /// The average bitrate the written file came to, in Mbps.
+    done-mbps: string,
     /// nothing on the timeline to export
     empty: bool,
 }
@@ -260,9 +262,6 @@ component SummarySection inherits DialogSection {
 
 component DestinationSection inherits DialogSection {
     in property <ExportData> data;
-    /// A phone has no folder picker: the file goes where the path under
-    /// the field says, so there is no Browse to press.
-    in property <bool> phone;
 
     callback name-edited(name: string);
     callback browse();
@@ -276,7 +275,7 @@ component DestinationSection inherits DialogSection {
             edited(text) => { root.name-edited(text); }
         }
 
-        if !root.phone: Button {
+        Button {
             label: I18n.t("export.browse");
             glyph: Glyph.import;
             clicked => { root.browse(); }
@@ -368,8 +367,8 @@ component OutputSection inherits DialogSection {
     // Export rather than found in the file.
     if root.data.see-through && !root.data.keeps-alpha: Text {
         text: I18n.t("export.noTransparency");
-        color: Theme.fg-dim;
-        font-size: Theme.fs-sm;
+        color: Theme.fg-muted;
+        font-size: Theme.fs-prose;
         wrap: word-wrap;
     }
 
@@ -387,9 +386,11 @@ component OutputSection inherits DialogSection {
     }
 
     // The bitrate: what this frame and rate are uploaded at (YouTube's
-    // recommendation, which every platform takes) until it is dragged,
-    // stepped or typed to another. The encoder keeps to it as an average,
-    // so the size on the Export button is the size written.
+    // recommendation, which every platform takes), or what the footage
+    // was recorded at where that is more, until it is dragged, stepped or
+    // typed to another. The encoder holds to it as an average, and comes
+    // in under on calm footage, so the size on the Export button is about
+    // the most it writes; the done line says what it did write.
     if root.data.rate-controlled: DialogRow {
         label: I18n.t("export.bitrate");
         HorizontalLayout {
@@ -433,8 +434,6 @@ component ExportFooter inherits VerticalLayout {
     /// The button runs the footer's width on a phone, and keeps to a
     /// button's width on a desk, where the width would make it a banner.
     in property <bool> narrow;
-    /// A phone has no file manager to show the file in.
-    in property <bool> phone;
 
     callback begin();
     callback cancel();
@@ -464,7 +463,7 @@ component ExportFooter inherits VerticalLayout {
                 horizontal-stretch: 1;
                 text: root.data.message;
                 color: Theme.danger;
-                font-size: Theme.fs-sm;
+                font-size: Theme.fs-prose;
                 wrap: word-wrap;
             }
 
@@ -525,7 +524,7 @@ component ExportFooter inherits VerticalLayout {
         }
 
         Text {
-            text: I18n.t1("export.exported", "\{root.data.done-size}");
+            text: I18n.t2("export.exportedAt", "\{root.data.done-size}", "\{root.data.done-mbps}");
             color: Theme.green;
             font-size: Theme.fs;
             font-weight: Theme.weight-title;
@@ -537,7 +536,7 @@ component ExportFooter inherits VerticalLayout {
         spacing: 6px;
         alignment: start;
 
-        if !root.phone: Button {
+        Button {
             label: I18n.t("export.showInFolder");
             glyph: Glyph.import;
             clicked => { root.reveal(); }
@@ -582,8 +581,6 @@ component Measure inherits HorizontalLayout {
 
 export component ExportDialog inherits Rectangle {
     in property <ExportData> data;
-    /// A finger drives it: the body scrolls under a drag as well as a wheel.
-    in property <bool> phone;
     /// How far the system's bars reach into the window (its
     /// safe-area-insets; zero on a desk). The sheet's panel runs behind
     /// them; its header, its body and its buttons stay inside (#353).
@@ -722,7 +719,6 @@ export component ExportDialog inherits Rectangle {
             // ── the groups ───────────────────────────────────────────────
             PaneScroll {
                 vertical-stretch: 1;
-                finger: root.phone;
 
                 Measure {
                     padding-top: 8px;
@@ -732,7 +728,6 @@ export component ExportDialog inherits Rectangle {
                         SummarySection { first: true; data: root.data; }
                         if !root.running: DestinationSection {
                             data: root.data;
-                            phone: root.phone;
                             name-edited(name) => { root.name-edited(name); }
                             browse => { root.browse(); }
                         }
@@ -766,7 +761,6 @@ export component ExportDialog inherits Rectangle {
                             SummarySection { data: root.data; }
                             DestinationSection {
                                 data: root.data;
-                                phone: root.phone;
                                 name-edited(name) => { root.name-edited(name); }
                                 browse => { root.browse(); }
                             }
@@ -827,7 +821,6 @@ export component ExportDialog inherits Rectangle {
                             DestinationSection {
                                 first: true;
                                 data: root.data;
-                                phone: root.phone;
                                 name-edited(name) => { root.name-edited(name); }
                                 browse => { root.browse(); }
                             }
@@ -849,7 +842,6 @@ export component ExportDialog inherits Rectangle {
                 ExportFooter {
                     data: root.data;
                     narrow: root.columns == 1;
-                    phone: root.phone;
                     begin => { root.begin(); }
                     cancel => { root.cancel(); }
                     reveal => { root.reveal(); }

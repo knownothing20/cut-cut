@@ -3,7 +3,10 @@
 
 //! Text-to-speech: text in, a narration WAV in the project folder out.
 //!
-//! Two families of voice, one front. **Chatterbox Turbo**, on the desktop,
+//! Three families of voice, one front. **Kokoro**, on the desktop, is one
+//! network with 54 voices of its own in eight languages, quick and light
+//! ([`crate::kokoro`]); it is what reads anything but English.
+//! **Chatterbox Turbo**, on the desktop,
 //! reads in the voice of a recording - a stock one Concat carries, or the
 //! sound of whatever clip is selected, the narrator's own voice from
 //! footage already in the project - closer to a studio voice, at a
@@ -30,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use concat_core::Halt;
 use concat_host::{AppDirs, SingleFlight, projects};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +46,11 @@ pub enum Family {
     /// Resemble's Chatterbox Turbo: a voice is a reference recording.
     #[default]
     Chatterbox,
+    /// hexgrad's Kokoro: 54 voices of its own, in eight languages.
+    Kokoro,
+    /// Kyutai's Pocket TTS: a voice is a recording, read in one of its
+    /// languages, quickly on a plain CPU.
+    Pocket,
     /// The phone's own text-to-speech engine, in the phone's voice.
     System,
 }
@@ -50,10 +59,24 @@ pub enum Family {
 /// settings show it as a model like any other.
 pub const SYSTEM_ID: &str = "system-voice";
 
+/// Kokoro's model id, whether or not this build reads with it.
+pub const KOKORO_ID: &str = "kokoro-82m-v1.0";
+
+/// The quick voice's model id, whether or not this build reads with it.
+pub const POCKET_ID: &str = "pocket-tts";
+
+/// The language the quick voice is downloaded with, and reads in when
+/// none is chosen.
+pub const POCKET_FIRST: &str = "en";
+
 /// The family a model id belongs to.
 pub fn family_of(id: &str) -> Family {
     if id == SYSTEM_ID {
         Family::System
+    } else if id == KOKORO_ID {
+        Family::Kokoro
+    } else if id == POCKET_ID {
+        Family::Pocket
     } else {
         Family::Chatterbox
     }
@@ -101,6 +124,20 @@ const KNOWN_MODELS: &[KnownModel] = &[
         blurb: "The closest to a studio voice; reads in a stock voice or any sample of your own. English, slow, a gigabyte.",
         approx_bytes: crate::chatterbox::BUNDLE_BYTES,
     },
+    #[cfg(feature = "kokoro")]
+    KnownModel {
+        id: crate::kokoro::ID,
+        label: "Many voices",
+        blurb: "54 voices in eight languages: English, Spanish, French, Hindi, Italian, Japanese, Chinese and Portuguese. Quick, and light on the machine.",
+        approx_bytes: crate::kokoro::BYTES,
+    },
+    #[cfg(feature = "pocket")]
+    KnownModel {
+        id: crate::pocket::ID,
+        label: "Quick voice",
+        blurb: "Reads in any voice from a few seconds of it, quicker than it plays on most computers. English, German, Spanish, Italian and Portuguese; a language comes down the first time you read in it.",
+        approx_bytes: crate::pocket::BYTES,
+    },
     KnownModel {
         id: SYSTEM_ID,
         label: "Phone voice",
@@ -130,11 +167,63 @@ pub const CHATTERBOX_VOICES: &[(i32, &str, Option<&str>)] = &[
 /// A recording of the caller's choosing, read by Chatterbox.
 pub const CHATTERBOX_CLONE: i32 = 2099;
 
+/// The quick voice's voices: Chatterbox's four readers in each of its
+/// languages, and in each a recording of the caller's choosing (the id
+/// ending in 9). A voice's language is the one it is read in; the prefix
+/// is the reader's accent in English and the language's otherwise, as
+/// `speech::voice_label` reads it. The ids from 4010 are French's, kept
+/// for it: the only French model there is reads as fast as it plays and
+/// loses its place eight-bit, so French waits for a small one.
+pub const POCKET_VOICES: &[(i32, &str, Option<&str>, &str)] = &[
+    (4000, "af_elizabeth", Some("elizabeth-klett.flac"), "en"),
+    (4001, "am_mark", Some("mark-f-smith.flac"), "en"),
+    (4002, "bf_ruth", Some("ruth-golding.flac"), "en"),
+    (4003, "xm_bob", Some("bob-neufeld.flac"), "en"),
+    (4009, "pocket_clone", None, "en"),
+    (4020, "xf_elizabeth", Some("elizabeth-klett.flac"), "de"),
+    (4021, "xm_mark", Some("mark-f-smith.flac"), "de"),
+    (4022, "xf_ruth", Some("ruth-golding.flac"), "de"),
+    (4023, "xm_bob", Some("bob-neufeld.flac"), "de"),
+    (4029, "pocket_clone", None, "de"),
+    (4030, "ef_elizabeth", Some("elizabeth-klett.flac"), "es"),
+    (4031, "em_mark", Some("mark-f-smith.flac"), "es"),
+    (4032, "ef_ruth", Some("ruth-golding.flac"), "es"),
+    (4033, "em_bob", Some("bob-neufeld.flac"), "es"),
+    (4039, "pocket_clone", None, "es"),
+    (4040, "if_elizabeth", Some("elizabeth-klett.flac"), "it"),
+    (4041, "im_mark", Some("mark-f-smith.flac"), "it"),
+    (4042, "if_ruth", Some("ruth-golding.flac"), "it"),
+    (4043, "im_bob", Some("bob-neufeld.flac"), "it"),
+    (4049, "pocket_clone", None, "it"),
+    (4050, "pf_elizabeth", Some("elizabeth-klett.flac"), "pt"),
+    (4051, "pm_mark", Some("mark-f-smith.flac"), "pt"),
+    (4052, "pf_ruth", Some("ruth-golding.flac"), "pt"),
+    (4053, "pm_bob", Some("bob-neufeld.flac"), "pt"),
+    (4059, "pocket_clone", None, "pt"),
+];
+
+/// The quick voice's clone id for `language`.
+pub fn pocket_clone(language: &str) -> Option<i32> {
+    POCKET_VOICES
+        .iter()
+        .find(|(id, _, file, code)| file.is_none() && *code == language && *id % 10 == 9)
+        .map(|(id, _, _, _)| *id)
+}
+
+/// The language a quick voice reads in.
+#[cfg_attr(not(feature = "pocket"), allow(dead_code))]
+fn pocket_language(voice: i32) -> Option<&'static str> {
+    POCKET_VOICES
+        .iter()
+        .find(|(id, _, _, _)| *id == voice)
+        .map(|(_, _, _, code)| *code)
+}
+
 /// The phone's voice: whichever its engine is set to.
 pub const SYSTEM_VOICES: &[(i32, &str)] = &[(3000, "system_default")];
 
 /// The stock recordings Concat carries, by file name.
-#[cfg(feature = "chatterbox")]
+#[cfg(any(feature = "chatterbox", feature = "pocket"))]
 const RECORDINGS: &[(&str, &[u8])] = &[
     (
         "elizabeth-klett.flac",
@@ -157,16 +246,34 @@ const RECORDINGS: &[(&str, &[u8])] = &[
 /// Whether a voice is a recording of the caller's choosing.
 pub fn is_clone(voice: i32) -> bool {
     voice == CHATTERBOX_CLONE
+        || POCKET_VOICES
+            .iter()
+            .any(|(id, _, file, _)| *id == voice && file.is_none())
 }
 
 /// Chatterbox reads the voice from this many seconds of a recording at
 /// most; more costs time and adds nothing.
 pub const REFERENCE_SECONDS: f64 = 10.0;
 
+/// Kokoro's voices: its own table, where this build has it.
+fn kokoro_voice(voice: i32) -> Option<&'static str> {
+    #[cfg(feature = "kokoro")]
+    return crate::kokoro::voice(voice).map(|voice| voice.name);
+    #[cfg(not(feature = "kokoro"))]
+    {
+        let _ = voice;
+        None
+    }
+}
+
 /// Which family a voice id belongs to.
 pub fn voice_family(voice: i32) -> Option<Family> {
-    if CHATTERBOX_VOICES.iter().any(|(id, _, _)| *id == voice) {
+    if kokoro_voice(voice).is_some() {
+        Some(Family::Kokoro)
+    } else if CHATTERBOX_VOICES.iter().any(|(id, _, _)| *id == voice) {
         Some(Family::Chatterbox)
+    } else if POCKET_VOICES.iter().any(|(id, _, _, _)| *id == voice) {
+        Some(Family::Pocket)
     } else if SYSTEM_VOICES.iter().any(|(id, _)| *id == voice) {
         Some(Family::System)
     } else {
@@ -176,16 +283,24 @@ pub fn voice_family(voice: i32) -> Option<Family> {
 
 /// The name of a voice, in either family.
 fn voice_name(voice: i32) -> Option<&'static str> {
-    CHATTERBOX_VOICES
-        .iter()
-        .find(|(id, _, _)| *id == voice)
-        .map(|(_, name, _)| *name)
-        .or_else(|| {
-            SYSTEM_VOICES
-                .iter()
-                .find(|(id, _)| *id == voice)
-                .map(|(_, name)| *name)
-        })
+    kokoro_voice(voice).or_else(|| {
+        CHATTERBOX_VOICES
+            .iter()
+            .find(|(id, _, _)| *id == voice)
+            .map(|(_, name, _)| *name)
+            .or_else(|| {
+                POCKET_VOICES
+                    .iter()
+                    .find(|(id, _, _, _)| *id == voice)
+                    .map(|(_, name, _, _)| *name)
+            })
+            .or_else(|| {
+                SYSTEM_VOICES
+                    .iter()
+                    .find(|(id, _)| *id == voice)
+                    .map(|(_, name)| *name)
+            })
+    })
 }
 
 fn known(id: &str) -> Option<&'static KnownModel> {
@@ -211,6 +326,10 @@ fn model_dir(dirs: &AppDirs, id: &str) -> Result<PathBuf, String> {
 fn model_downloaded(dirs: &AppDirs, id: &str) -> bool {
     match family_of(id) {
         Family::System => system_voice().is_some(),
+        #[cfg(feature = "kokoro")]
+        Family::Kokoro => model_dir(dirs, id).is_ok_and(|dir| crate::kokoro::installed(&dir)),
+        #[cfg(not(feature = "kokoro"))]
+        Family::Kokoro => false,
         #[cfg(feature = "chatterbox")]
         Family::Chatterbox => {
             model_dir(dirs, id).is_ok_and(|dir| crate::chatterbox::installed(&dir))
@@ -220,6 +339,10 @@ fn model_downloaded(dirs: &AppDirs, id: &str) -> bool {
             let _ = dirs;
             false
         }
+        #[cfg(feature = "pocket")]
+        Family::Pocket => model_dir(dirs, id).is_ok_and(|dir| crate::pocket::installed(&dir)),
+        #[cfg(not(feature = "pocket"))]
+        Family::Pocket => false,
     }
 }
 
@@ -255,8 +378,14 @@ pub struct VoiceInfo {
     /// The voice id, what synthesis wants back: one of
     /// [`CHATTERBOX_VOICES`] or [`SYSTEM_VOICES`].
     pub id: i32,
-    /// The voice's name, `chatterbox_<name>` or `system_default`.
+    /// The voice's name: Kokoro's as its model card gives it (`af_heart`),
+    /// Chatterbox's as `speech::voice_label` reads it, or `system_default`.
     pub name: String,
+    /// The language it reads, as a BCP 47 code (`es`, `en-GB`): Kokoro's
+    /// voices, which each speak one. Absent for a voice that reads what
+    /// it is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// The family whose models read with this voice.
     pub family: Family,
     /// A picture of the voice, as a path to an image file, for the voice
@@ -268,7 +397,7 @@ pub struct VoiceInfo {
 }
 
 /// A recording to read in the voice of: the clip the sheet was given.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Reference {
     /// The media file.
@@ -291,7 +420,7 @@ pub struct TtsStatus {
 }
 
 /// What to say, and where the file goes.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeakRequest {
     /// Which model to use, e.g. "chatterbox-turbo-q8".
@@ -312,7 +441,7 @@ pub struct SpeakRequest {
 }
 
 /// What synthesis produced.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeakResult {
     /// Absolute path of the written WAV, ready for the media import path.
@@ -326,21 +455,19 @@ pub struct SpeakResult {
 struct CachedEngine {
     model_id: String,
     tts: Box<crate::chatterbox::Engine>,
-    /// Whether it was loaded for the accelerator rather than the CPU.
-    accelerated: bool,
 }
 
-/// Why a read failed, as far as the accelerator is concerned: the runtime
-/// failed running one of the networks, which the accelerator may be to
-/// blame for and the CPU may well run - DirectML refuses some of
-/// Chatterbox's quantised attention (#291) - or something else, which the
-/// CPU would stop at too: the text, the recording, a cancel.
+/// Why a read failed: the runtime failed running one of the networks, or
+/// something else did - the text, the recording - or it did not fail at
+/// all, having been told to stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadError {
     /// The runtime failed running a network.
     Runtime(String),
-    /// Anything else.
+    /// Any other failure.
     Other(String),
+    /// The read was told to stop.
+    Cancelled,
 }
 
 impl From<String> for ReadError {
@@ -359,60 +486,19 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Runtime(message) | ReadError::Other(message) => f.write_str(message),
+            ReadError::Cancelled => f.write_str("cancelled"),
         }
     }
 }
 
-/// The accelerator the runtime is asked for here, by the name its log
-/// lines use.
-#[cfg_attr(not(feature = "chatterbox"), allow(dead_code))]
-fn accelerator() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "CoreML"
-    } else {
-        "the accelerator"
-    }
-}
-
-/// `read` on `engine`, and when an engine loaded for the accelerator fails
-/// it in the runtime, `read` once more on the engine `on_cpu` loads for the
-/// CPU. A model that loads for the accelerator can still be refused there a
-/// network at a time, mid-read, and loading alone never found that out
-/// (#291); slower is better than no voice. Any other failure is handed
-/// back as it is, and nothing is loaded.
-///
-/// The CPU engine comes back beside the result, whether or not the second
-/// read went through, for the caller to keep in place of the one that
-/// failed: an accelerator that refused a network once will refuse it again.
-#[cfg_attr(not(feature = "chatterbox"), allow(dead_code))]
-fn read_or_on_cpu<E, T>(
-    engine: &E,
-    accelerated: bool,
-    model: &str,
-    mut read: impl FnMut(&E) -> Result<T, ReadError>,
-    on_cpu: impl FnOnce() -> Result<E, String>,
-) -> (Result<T, String>, Option<E>) {
-    match read(engine) {
-        Ok(done) => (Ok(done), None),
-        Err(ReadError::Runtime(error)) if accelerated => {
-            log::warn!(
-                "tts: {model} failed on {} ({error}); loading it for the CPU and reading again",
-                accelerator()
-            );
-            match on_cpu() {
-                Ok(cpu) => {
-                    let again = read(&cpu).map_err(|error| error.to_string());
-                    (again, Some(cpu))
-                }
-                Err(load) => (
-                    Err(format!(
-                        "{error}; and it would not load for the CPU either: {load}"
-                    )),
-                    None,
-                ),
-            }
+/// A read's end as a job's: a cancel is a cancel, and either kind of
+/// failure a failure in its own words.
+impl From<ReadError> for Halt {
+    fn from(error: ReadError) -> Halt {
+        match error {
+            ReadError::Runtime(message) | ReadError::Other(message) => Halt::Failed(message),
+            ReadError::Cancelled => Halt::Cancelled,
         }
-        Err(error) => (Err(error.to_string()), None),
     }
 }
 
@@ -431,11 +517,12 @@ pub struct Speech {
     engine: Mutex<Option<CachedEngine>>,
     #[cfg(not(feature = "chatterbox"))]
     engine: Mutex<Option<String>>,
-    /// The models the accelerator failed to run this session: loaded for
-    /// the CPU from then on, rather than tried there and failed again each
-    /// time one is loaded.
-    #[cfg_attr(not(feature = "chatterbox"), allow(dead_code))]
-    on_cpu: Mutex<std::collections::HashSet<String>>,
+    /// Kokoro, open, with its dictionaries read: kept between reads.
+    #[cfg(feature = "kokoro")]
+    kokoro: Mutex<Option<Arc<crate::kokoro::Kokoro>>>,
+    /// The quick voice, open in one language: kept between reads.
+    #[cfg(feature = "pocket")]
+    pocket: Mutex<Option<Arc<crate::pocket::Pocket>>>,
 }
 
 impl Default for Speech {
@@ -451,7 +538,10 @@ impl Speech {
             gate: Arc::new(SingleFlight::new()),
             downloads: Arc::new(SingleFlight::new()),
             engine: Mutex::new(None),
-            on_cpu: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "kokoro")]
+            kokoro: Mutex::new(None),
+            #[cfg(feature = "pocket")]
+            pocket: Mutex::new(None),
         }
     }
 
@@ -472,19 +562,25 @@ impl Speech {
                     downloaded: model_downloaded(dirs, model.id),
                 })
                 .collect(),
-            voices: CHATTERBOX_VOICES
-                .iter()
-                .filter(|_| {
-                    KNOWN_MODELS
+            voices: pocket_voices()
+                .into_iter()
+                .chain(
+                    CHATTERBOX_VOICES
                         .iter()
-                        .any(|model| family_of(model.id) == Family::Chatterbox)
-                })
-                .map(|(id, name, _)| VoiceInfo {
-                    id: *id,
-                    name: (*name).to_owned(),
-                    family: Family::Chatterbox,
-                    avatar: None,
-                })
+                        .filter(|_| {
+                            KNOWN_MODELS
+                                .iter()
+                                .any(|model| family_of(model.id) == Family::Chatterbox)
+                        })
+                        .map(|(id, name, _)| VoiceInfo {
+                            id: *id,
+                            name: (*name).to_owned(),
+                            language: None,
+                            family: Family::Chatterbox,
+                            avatar: None,
+                        }),
+                )
+                .chain(kokoro_voices())
                 .chain(
                     SYSTEM_VOICES
                         .iter()
@@ -492,6 +588,7 @@ impl Speech {
                         .map(|(id, name)| VoiceInfo {
                             id: *id,
                             name: (*name).to_owned(),
+                            language: None,
                             family: Family::System,
                             avatar: None,
                         }),
@@ -508,18 +605,34 @@ impl Speech {
         dirs: &AppDirs,
         id: &str,
         mut progress: impl FnMut(DownloadProgress),
-    ) -> Result<(), String> {
+    ) -> Result<(), Halt> {
         let job = self.downloads.begin("voice model download")?;
         let cancel = job.cancel_flag();
         let destination = model_dir(dirs, id)?;
         match family_of(id) {
             Family::System => Ok(()),
+            #[cfg(feature = "kokoro")]
+            Family::Kokoro => crate::kokoro::download(&destination, cancel, &mut progress),
+            #[cfg(not(feature = "kokoro"))]
+            Family::Kokoro => {
+                let _ = (&destination, cancel, &mut progress);
+                Err("Many voices are not part of this build".into())
+            }
             #[cfg(feature = "chatterbox")]
             Family::Chatterbox => crate::chatterbox::download(&destination, cancel, &mut progress),
             #[cfg(not(feature = "chatterbox"))]
             Family::Chatterbox => {
                 let _ = (destination, cancel, &mut progress);
-                Err("The studio voice is not part of this build".to_owned())
+                Err("The studio voice is not part of this build".into())
+            }
+            #[cfg(feature = "pocket")]
+            Family::Pocket => {
+                crate::pocket::download(&destination, crate::pocket::FIRST, cancel, &mut progress)
+            }
+            #[cfg(not(feature = "pocket"))]
+            Family::Pocket => {
+                let _ = (destination, cancel, &mut progress);
+                Err("The quick voice is not part of this build".into())
             }
         }
     }
@@ -555,6 +668,20 @@ impl Speech {
         }
         #[cfg(not(feature = "chatterbox"))]
         let _ = &mut engine;
+        #[cfg(feature = "kokoro")]
+        if family_of(id) == Family::Kokoro {
+            if let Ok(mut kokoro) = self.kokoro.try_lock() {
+                *kokoro = None;
+            }
+            concat_infer::forget(&dir);
+        }
+        #[cfg(feature = "pocket")]
+        if family_of(id) == Family::Pocket {
+            *self.pocket.try_lock().map_err(|_| {
+                "speech is being generated - wait for it or cancel it first".to_owned()
+            })? = None;
+            concat_infer::forget(&dir);
+        }
         std::fs::remove_dir_all(&dir)
             .map_err(|error| format!("could not remove {}: {error}", dir.display()))
     }
@@ -562,6 +689,14 @@ impl Speech {
     /// The model still loaded from the last read, which the next read
     /// with it does not load again. None while a read holds it.
     pub fn loaded_model(&self) -> Option<String> {
+        #[cfg(feature = "kokoro")]
+        if self.kokoro.try_lock().is_ok_and(|kokoro| kokoro.is_some()) {
+            return Some(crate::kokoro::ID.to_owned());
+        }
+        #[cfg(feature = "pocket")]
+        if self.pocket.try_lock().is_ok_and(|pocket| pocket.is_some()) {
+            return Some(crate::pocket::ID.to_owned());
+        }
         let engine = self.engine.try_lock().ok()?;
         #[cfg(feature = "chatterbox")]
         return engine.as_ref().map(|cached| cached.model_id.clone());
@@ -578,14 +713,14 @@ impl Speech {
         dirs: &AppDirs,
         request: &SpeakRequest,
         mut progress: impl FnMut(JobStage) + Send + 'static,
-    ) -> Result<SpeakResult, String> {
+    ) -> Result<SpeakResult, Halt> {
         let job = self.gate.begin("speech generation")?;
         let cancel = job.cancel_handle();
         let started = std::time::Instant::now();
 
         let text = request.text.trim();
         if text.is_empty() {
-            return Err("nothing to say: the text is empty".to_owned());
+            return Err("nothing to say: the text is empty".into());
         }
         let family = family_of(&request.model_id);
         log::info!(
@@ -610,9 +745,10 @@ impl Speech {
                 return Err(format!(
                     "voice {} does not belong to {}",
                     request.voice, request.model_id
-                ));
+                )
+                .into());
             }
-            None => return Err(format!("unknown voice {}", request.voice)),
+            None => return Err(format!("unknown voice {}", request.voice).into()),
         }
         let speed = if request.speed.is_finite() {
             request.speed.clamp(0.5, 2.0)
@@ -625,7 +761,8 @@ impl Speech {
             return Err(format!(
                 "model {} is not downloaded - see Settings > Speech",
                 request.model_id
-            ));
+            )
+            .into());
         }
 
         // The WAV goes in the project so it travels (and dies) with it - and
@@ -633,7 +770,7 @@ impl Speech {
         // it: cache is for things that can be regenerated.
         let root = Path::new(&request.project);
         if !projects::is_project(root) {
-            return Err(format!("{} is not a project folder", request.project));
+            return Err(format!("{} is not a project folder", request.project).into());
         }
         let out_dir = root.join("audio");
         std::fs::create_dir_all(&out_dir)
@@ -648,6 +785,49 @@ impl Speech {
         let voice_name = voice_name(request.voice).unwrap_or("voice");
         let file = out_dir.join(format!("speech-{voice_name}-{stamp}.wav"));
 
+        if family == Family::Kokoro {
+            #[cfg(feature = "kokoro")]
+            {
+                let duration = self.speak_kokoro(
+                    &dir,
+                    request.voice,
+                    text,
+                    speed,
+                    &file,
+                    &cancel,
+                    &mut progress,
+                )?;
+                log::info!(
+                    "tts: wrote {} ({duration:.2}s) in {:.1}s",
+                    file.display(),
+                    started.elapsed().as_secs_f32()
+                );
+                return Ok(SpeakResult {
+                    path: file.to_string_lossy().into_owned(),
+                    duration,
+                });
+            }
+            #[cfg(not(feature = "kokoro"))]
+            return Err("Many voices are not part of this build".into());
+        }
+        if family == Family::Pocket {
+            #[cfg(feature = "pocket")]
+            {
+                let duration =
+                    self.speak_pocket(dirs, &dir, request, text, &file, &cancel, &mut progress)?;
+                log::info!(
+                    "tts: wrote {} ({duration:.2}s) in {:.1}s",
+                    file.display(),
+                    started.elapsed().as_secs_f32()
+                );
+                return Ok(SpeakResult {
+                    path: file.to_string_lossy().into_owned(),
+                    duration,
+                });
+            }
+            #[cfg(not(feature = "pocket"))]
+            return Err("The quick voice is not part of this build".into());
+        }
         if family == Family::System {
             let voice = system_voice().ok_or("this device has no voice of its own")?;
             let duration = speak_on_the_phone(voice, text, speed, &file, &cancel, &mut progress)?;
@@ -665,7 +845,7 @@ impl Speech {
         #[cfg(not(feature = "chatterbox"))]
         {
             let _ = (dir, speed, cancel, &mut progress);
-            Err("The studio voice is not part of this build".to_owned())
+            Err("The studio voice is not part of this build".into())
         }
         #[cfg(feature = "chatterbox")]
         {
@@ -681,38 +861,8 @@ impl Speech {
                 // Load before overwriting: a failed load keeps the old engine.
                 progress(JobStage::Loading);
                 let loading = std::time::Instant::now();
-                let load = |accelerated: bool| -> Result<Box<crate::chatterbox::Engine>, String> {
-                    log::info!(
-                        "tts: loading {} from {} for the {}",
-                        request.model_id,
-                        dir.display(),
-                        if accelerated { "accelerator" } else { "CPU" }
-                    );
-                    Ok(Box::new(crate::chatterbox::Engine::load(
-                        &dir,
-                        accelerated,
-                    )?))
-                };
-                // The accelerator where there is one, and the CPU when a
-                // model will not load for it: slower is better than not at
-                // all, and nobody should have to find a setting to get the
-                // voice back. A model the accelerator failed to run this
-                // session goes straight to the CPU.
-                let refused = self
-                    .on_cpu
-                    .lock()
-                    .is_ok_and(|models| models.contains(&request.model_id));
-                let (tts, accelerated) = match load(crate::accelerated() && !refused) {
-                    Ok(tts) => (tts, crate::accelerated() && !refused),
-                    Err(error) if crate::accelerated() && !refused => {
-                        log::warn!(
-                            "tts: {} would not load on the accelerator ({error}); loading it for the CPU",
-                            request.model_id
-                        );
-                        (load(false)?, false)
-                    }
-                    Err(error) => return Err(error),
-                };
+                log::info!("tts: loading {} from {}", request.model_id, dir.display());
+                let tts = Box::new(crate::chatterbox::Engine::load(&dir)?);
                 log::info!(
                     "tts: {} loaded in {:.1}s",
                     request.model_id,
@@ -721,11 +871,9 @@ impl Speech {
                 *engine = Some(CachedEngine {
                     model_id: request.model_id.clone(),
                     tts,
-                    accelerated,
                 });
             }
-            let cached = engine.as_ref().expect("engine cached above");
-            let (chatterbox, accelerated) = (&cached.tts, cached.accelerated);
+            let chatterbox = &engine.as_ref().expect("engine cached above").tts;
 
             // A named voice's recording is one Concat carries; a chosen
             // recording is the request's own.
@@ -740,35 +888,17 @@ impl Speech {
                 done: 0.0,
                 next: CHATTERBOX_STEP,
             });
-            let (spoken, on_cpu) = read_or_on_cpu(
-                chatterbox.as_ref(),
-                accelerated,
-                &request.model_id,
-                |chatterbox| {
-                    chatterbox.speak(text, &samples, &cancel, &mut |done| {
-                        progress(JobStage::Working {
-                            done,
-                            next: (done + CHATTERBOX_STEP).min(1.0),
-                        });
-                    })
-                },
-                || crate::chatterbox::Engine::load(&dir, false),
-            );
-            // The CPU engine stays for the session, and the model is
-            // loaded for the CPU from now on.
-            if let Some(cpu) = on_cpu {
-                if let Ok(mut models) = self.on_cpu.lock() {
-                    models.insert(request.model_id.clone());
-                }
-                *engine = Some(CachedEngine {
-                    model_id: request.model_id.clone(),
-                    tts: Box::new(cpu),
-                    accelerated: false,
-                });
-            }
+            let spoken = chatterbox
+                .speak(text, &samples, &cancel, &mut |done| {
+                    progress(JobStage::Working {
+                        done,
+                        next: (done + CHATTERBOX_STEP).min(1.0),
+                    });
+                })
+                .map_err(Halt::from);
             let spoken = spoken?;
             if spoken.is_empty() {
-                return Err("the engine produced no audio for this text".to_owned());
+                return Err("the engine produced no audio for this text".into());
             }
             let rate = crate::chatterbox::SAMPLE_RATE;
             std::fs::write(&file, wav_bytes(&spoken, rate))
@@ -786,6 +916,152 @@ impl Speech {
         }
     }
 
+    /// Reads `text` with the quick voice into `file`, in the language and
+    /// voice the request's voice names: the language's files fetched first
+    /// if this is the first read in it, the model opened unless the last
+    /// read left it open in that language. Returns the seconds written.
+    #[cfg(feature = "pocket")]
+    #[allow(clippy::too_many_arguments)]
+    fn speak_pocket(
+        &self,
+        dirs: &AppDirs,
+        dir: &Path,
+        request: &SpeakRequest,
+        text: &str,
+        file: &Path,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        progress: &mut dyn FnMut(JobStage),
+    ) -> Result<f64, Halt> {
+        let code = pocket_language(request.voice)
+            .ok_or_else(|| format!("voice {} reads no language", request.voice))?;
+        let mut open = self
+            .pocket
+            .lock()
+            .map_err(|_| "speech state poisoned".to_owned())?;
+        if open.as_ref().is_none_or(|pocket| pocket.code() != code) {
+            if !crate::pocket::has_language(dir, code) {
+                let fetching = std::time::Instant::now();
+                log::info!("tts: fetching the quick voice's {code} files");
+                let _download = self.downloads.begin("voice model download")?;
+                progress(JobStage::Fetching {
+                    received: 0,
+                    total: crate::pocket::language_bytes(code),
+                });
+                crate::pocket::download(dir, code, cancel, &mut |report| {
+                    progress(JobStage::Fetching {
+                        received: report.received,
+                        total: report.total,
+                    });
+                })?;
+                log::info!(
+                    "tts: the quick voice's {code} files came in {:.1}s",
+                    fetching.elapsed().as_secs_f32()
+                );
+            }
+            progress(JobStage::Loading);
+            let loading = std::time::Instant::now();
+            *open = None;
+            let pocket = crate::pocket::Pocket::open(dir, code, &mut || {})?;
+            log::info!(
+                "tts: quick voice ({code}) open in {:.1}s",
+                loading.elapsed().as_secs_f32()
+            );
+            *open = Some(Arc::new(pocket));
+        }
+        let pocket = Arc::clone(open.as_ref().expect("opened above"));
+        let recordings = if is_clone(request.voice) {
+            dir.to_owned()
+        } else {
+            recordings_dir(dirs)?
+        };
+        progress(JobStage::Reading);
+        let samples = reference_samples(&recordings, request)?;
+        let voice = pocket.hear(&samples).map_err(Halt::from)?;
+        progress(JobStage::Working {
+            done: 0.0,
+            next: POCKET_STEP,
+        });
+        let spoken = pocket
+            .speak(text, &voice, cancel, &mut |done| {
+                progress(JobStage::Working {
+                    done,
+                    next: (done + POCKET_STEP).min(1.0),
+                });
+            })
+            .map_err(Halt::from)?;
+        if spoken.is_empty() {
+            return Err("the engine produced no audio for this text".into());
+        }
+        let rate = crate::pocket::SAMPLE_RATE;
+        std::fs::write(file, wav_bytes(&spoken, rate))
+            .map_err(|error| format!("could not write {}: {error}", file.display()))?;
+        Ok(spoken.len() as f64 / f64::from(rate))
+    }
+
+    /// Reads `text` with Kokoro in `voice` into `file`, opening the model
+    /// unless the last read left it open. Returns the seconds written.
+    #[cfg(feature = "kokoro")]
+    #[allow(clippy::too_many_arguments)]
+    fn speak_kokoro(
+        &self,
+        dir: &Path,
+        voice: i32,
+        text: &str,
+        speed: f32,
+        file: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(JobStage),
+    ) -> Result<f64, Halt> {
+        let voice = crate::kokoro::voice(voice).ok_or_else(|| format!("unknown voice {voice}"))?;
+        let kokoro = {
+            let mut held = self
+                .kokoro
+                .lock()
+                .map_err(|_| "speech state poisoned".to_owned())?;
+            match held.as_ref() {
+                Some(kokoro) => Arc::clone(kokoro),
+                None => {
+                    progress(JobStage::Loading);
+                    let loading = std::time::Instant::now();
+                    let kokoro = Arc::new(crate::kokoro::Kokoro::open(dir, &mut || {})?);
+                    // The dictionaries are read here too, so the reading's
+                    // bar starts on the reading.
+                    if voice.language.is_english() {
+                        kokoro
+                            .lexicons()
+                            .english(voice.language == crate::kokoro::Language::EnglishGb)?;
+                    }
+                    log::info!(
+                        "tts: {} open in {:.2}s",
+                        crate::kokoro::ID,
+                        loading.elapsed().as_secs_f32()
+                    );
+                    *held = Some(Arc::clone(&kokoro));
+                    kokoro
+                }
+            }
+        };
+        progress(JobStage::Working {
+            done: 0.0,
+            next: KOKORO_STEP,
+        });
+        let samples = kokoro
+            .speak(text, voice, speed, cancel, &mut |done| {
+                progress(JobStage::Working {
+                    done,
+                    next: (done + KOKORO_STEP).min(1.0),
+                })
+            })
+            .map_err(Halt::from)?;
+        if samples.is_empty() {
+            return Err("the engine produced no audio for this text".into());
+        }
+        let rate = crate::kokoro::SAMPLE_RATE;
+        std::fs::write(file, wav_bytes(&samples, rate))
+            .map_err(|error| format!("could not write {}: {error}", file.display()))?;
+        Ok(samples.len() as f64 / f64::from(rate))
+    }
+
     /// Asks the running synthesis to stop.
     pub fn cancel(&self) {
         self.gate.cancel();
@@ -797,15 +1073,61 @@ impl Speech {
     }
 }
 
+/// How far ahead of Kokoro's last report its next is taken to be: it
+/// reports after each piece of a few sentences.
+#[cfg(feature = "kokoro")]
+const KOKORO_STEP: f32 = 0.2;
+
+/// Kokoro's voices, each with its language, where this build has them.
+fn kokoro_voices() -> Vec<VoiceInfo> {
+    #[cfg(feature = "kokoro")]
+    return crate::kokoro::VOICES
+        .iter()
+        .filter(|voice| voice.language.readable())
+        .map(|voice| VoiceInfo {
+            id: voice.id,
+            name: voice.name.to_owned(),
+            language: Some(voice.language.code().to_owned()),
+            family: Family::Kokoro,
+            avatar: None,
+        })
+        .collect();
+    #[cfg(not(feature = "kokoro"))]
+    Vec::new()
+}
+
+/// The quick voice's voices, each with its language, where this build has
+/// it.
+fn pocket_voices() -> Vec<VoiceInfo> {
+    if !cfg!(feature = "pocket") {
+        return Vec::new();
+    }
+    POCKET_VOICES
+        .iter()
+        .map(|(id, name, _, code)| VoiceInfo {
+            id: *id,
+            name: (*name).to_owned(),
+            language: Some((*code).to_owned()),
+            family: Family::Pocket,
+            avatar: None,
+        })
+        .collect()
+}
+
+/// How far ahead of the quick voice's last report its next is taken to
+/// be: it reports after each piece of a sentence or two.
+#[cfg(feature = "pocket")]
+const POCKET_STEP: f32 = 0.25;
+
 /// What Chatterbox listens to a voice at, and the rate of the recordings
 /// Concat carries.
-#[cfg_attr(not(feature = "chatterbox"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "chatterbox", feature = "pocket")), allow(dead_code))]
 const REFERENCE_RATE: u32 = 24_000;
 
 /// Where the stock recordings are: written out of the app beside the
 /// models the first time one is asked for, so the decoder reads them as it
 /// reads any file.
-#[cfg(feature = "chatterbox")]
+#[cfg(any(feature = "chatterbox", feature = "pocket"))]
 fn recordings_dir(dirs: &AppDirs) -> Result<PathBuf, String> {
     let dir = models_dir(dirs)?.join("voices");
     std::fs::create_dir_all(&dir)
@@ -865,14 +1187,14 @@ fn speak_on_the_phone(
     file: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(JobStage),
-) -> Result<f64, String> {
+) -> Result<f64, Halt> {
     let pieces = pieces(text, SYSTEM_PIECE);
     let count = pieces.len().max(1) as f32;
     let mut samples: Vec<f32> = Vec::new();
     let mut rate = 0u32;
     for (index, piece) in pieces.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err("speech generation cancelled".to_owned());
+            return Err(Halt::Cancelled);
         }
         progress(JobStage::Working {
             done: index as f32 / count,
@@ -901,7 +1223,7 @@ fn speak_on_the_phone(
         samples.extend(read?);
     }
     if samples.is_empty() {
-        return Err("the phone's voice produced no audio for this text".to_owned());
+        return Err("the phone's voice produced no audio for this text".into());
     }
     std::fs::write(file, wav_bytes(&samples, rate))
         .map_err(|error| format!("could not write {}: {error}", file.display()))?;
@@ -935,7 +1257,7 @@ pub(crate) fn wav_bytes(samples: &[f32], rate: u32) -> Vec<u8> {
 /// [`REFERENCE_RATE`]: one of the stock recordings in `dir` for a named
 /// voice, or the request's reference for a chosen one, cut to
 /// [`REFERENCE_SECONDS`] from where the voice is heard.
-#[cfg_attr(not(feature = "chatterbox"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "chatterbox", feature = "pocket")), allow(dead_code))]
 fn reference_samples(dir: &Path, request: &SpeakRequest) -> Result<Vec<f32>, String> {
     let (path, start) = if is_clone(request.voice) {
         let reference = request.reference.as_ref().ok_or_else(|| {
@@ -954,6 +1276,12 @@ fn reference_samples(dir: &Path, request: &SpeakRequest) -> Result<Vec<f32>, Str
             .iter()
             .find(|(id, _, _)| *id == request.voice)
             .and_then(|(_, _, file)| *file)
+            .or_else(|| {
+                POCKET_VOICES
+                    .iter()
+                    .find(|(id, _, _, _)| *id == request.voice)
+                    .and_then(|(_, _, file, _)| *file)
+            })
             .ok_or_else(|| format!("voice {} has no recording", request.voice))?;
         (dir.join(file), 0.0)
     };
@@ -1025,71 +1353,31 @@ mod tests {
         assert_eq!(cut.concat().matches("Word.").count(), 2_000);
     }
 
-    /// A read the accelerator's runtime fails is read again once on the
-    /// CPU, and the CPU engine comes back to be kept: DirectML refused
-    /// Chatterbox's attention mid-read, after it had loaded (#291).
+    /// The phone's voice told to stop is a cancel; its engine failing on a
+    /// file under a folder named `cancelled` is a failure, and says so.
     #[test]
-    fn a_read_the_accelerator_fails_is_read_again_on_the_cpu() {
-        let read = |engine: &&str| match *engine {
-            "gpu" => Err(ReadError::Runtime(
-                "MultiHeadAttention: E_INVALIDARG".to_owned(),
-            )),
-            _ => Ok(format!("read on the {engine}")),
-        };
-        let (result, kept) = read_or_on_cpu(&"gpu", true, "chatterbox", read, || Ok("cpu"));
-        assert_eq!(result.as_deref(), Ok("read on the cpu"));
-        assert_eq!(kept, Some("cpu"));
-
-        // Read once on the CPU, however it goes.
-        let mut reads = 0;
-        let (result, kept) = read_or_on_cpu(
-            &"gpu",
-            true,
-            "chatterbox",
-            |_: &&str| {
-                reads += 1;
-                Err::<(), _>(ReadError::Runtime("still refused".to_owned()))
-            },
-            || Ok("cpu"),
-        );
-        assert_eq!(reads, 2);
-        assert_eq!(result, Err("still refused".to_owned()));
-        assert_eq!(kept, Some("cpu"), "the CPU engine is kept all the same");
-
-        // A model that will not load for the CPU says both.
-        let (result, kept) = read_or_on_cpu(&"gpu", true, "chatterbox", read, || {
-            Err("no memory".to_owned())
+    fn a_read_on_the_phone_tells_its_cancel_from_a_failure_that_has_the_word() {
+        let dir = std::env::temp_dir().join(format!("concat-tts-halt-{}", std::process::id()));
+        let file = dir.join("cancelled").join("speech.wav");
+        let refuses: Box<SystemVoice> = Box::new(|_: &str, part: &Path, _: f32| {
+            Err(format!("the engine could not write {}", part.display()))
         });
-        let error = result.expect_err("nothing read");
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let failed = speak_on_the_phone(&refuses, "Hello there.", 1.0, &file, &go, &mut |_| {})
+            .expect_err("the engine refuses");
+        assert!(!failed.is_cancelled(), "{failed}");
         assert!(
-            error.contains("E_INVALIDARG") && error.contains("no memory"),
-            "{error}"
+            failed.failure().is_some_and(
+                |message| message.contains("could not write") && message.contains("cancelled")
+            ),
+            "{failed}"
         );
-        assert!(kept.is_none());
-    }
 
-    /// Nothing is loaded again for a failure the CPU would meet too, nor
-    /// for an engine on the CPU already.
-    #[test]
-    fn only_the_accelerators_failures_are_read_again() {
-        let never = || -> Result<&str, String> { panic!("loaded for the CPU") };
-        let (result, kept) = read_or_on_cpu(
-            &"gpu",
-            true,
-            "chatterbox",
-            |_: &&str| Err::<(), _>(ReadError::from("speech generation cancelled")),
-            never,
-        );
-        assert_eq!(result, Err("speech generation cancelled".to_owned()));
-        assert!(kept.is_none());
-        let (result, _) = read_or_on_cpu(
-            &"cpu",
-            false,
-            "chatterbox",
-            |_: &&str| Err::<(), _>(ReadError::Runtime("refused".to_owned())),
-            never,
-        );
-        assert_eq!(result, Err("refused".to_owned()));
+        let never: Box<SystemVoice> =
+            Box::new(|_: &str, _: &Path, _: f32| panic!("read after it was told to stop"));
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let stopped = speak_on_the_phone(&never, "Hello there.", 1.0, &file, &stop, &mut |_| {});
+        assert_eq!(stopped, Err(Halt::Cancelled));
     }
 
     #[test]
@@ -1100,7 +1388,14 @@ mod tests {
         assert_eq!(voice_family(CHATTERBOX_CLONE), Some(Family::Chatterbox));
         assert_eq!(voice_family(3000), Some(Family::System));
         assert!(is_clone(CHATTERBOX_CLONE) && !is_clone(2000) && !is_clone(3000));
-        assert_eq!(voice_family(3), None);
+        assert_eq!(voice_family(999), None);
+        assert_eq!(family_of(KOKORO_ID), Family::Kokoro);
+        #[cfg(feature = "kokoro")]
+        {
+            assert_eq!(voice_family(3), Some(Family::Kokoro));
+            assert_eq!(voice_name(3), Some("af_heart"));
+            assert_eq!(KOKORO_ID, crate::kokoro::ID);
+        }
         assert_eq!(voice_family(-1), None);
         for (id, name, _) in CHATTERBOX_VOICES {
             assert_eq!(voice_name(*id), Some(*name));

@@ -3,6 +3,8 @@
 
 //! Writing RGBA frames back out to a file.
 
+pub mod apart;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -58,17 +60,28 @@ pub enum VideoCodec {
     /// MPEG-4 Part 2, by FFmpeg's own encoder: never an export's, only the
     /// working copies Concat writes for itself on a desktop - a proxy, a
     /// reversed clip's pieces. Every FFmpeg build carries it, it loads no
-    /// driver, and it decodes in about two thirds of H.264's time; at
-    /// x264's quality its files are about half as large again, twice on
-    /// grainy footage. Eight bits. Not in [`VideoCodec::ALL`].
+    /// driver, and it decodes in about two thirds of H.264's time. Written
+    /// with every frame a keyframe, so any frame is one decode away: a
+    /// working copy is scrubbed, and that is worth its files being several
+    /// times larger than a long-GOP copy's. Eight bits. Not in
+    /// [`VideoCodec::ALL`].
     Mpeg4,
 }
+
+/// The quality, as an x264 CRF, of a copy the timeline reads in place of
+/// its source - an enhanced clip, a merged one, a reversed one - for as
+/// long as the project lives. Such a copy is encoded once more when the
+/// project is exported, so its own loss must vanish under the export's:
+/// measured on an M5 with VideoToolbox, a 16 Mbps 1080p export made
+/// through a copy at 8 scores within 0.15 VMAF of one made from the
+/// source (0.05 on grainy footage), where a copy at 16 cost up to 1.1.
+pub const KEEP_CRF: u8 = 8;
 
 impl VideoCodec {
     /// The codec Concat writes its own working copies in, a proxy and a
     /// reversed clip's pieces: MPEG-4 on a desktop, and on a phone H.264,
     /// which its chip encodes for nothing where MPEG-4 would be its CPU's.
-    pub const WORKING: VideoCodec = if cfg!(any(target_os = "android", target_os = "ios")) {
+    pub const WORKING: VideoCodec = if cfg!(target_os = "android") {
         VideoCodec::H264
     } else {
         VideoCodec::Mpeg4
@@ -196,16 +209,6 @@ impl VideoCodec {
                 VideoCodec::Hevc => &["hevc_mediacodec"],
                 VideoCodec::Av1 => &["av1_mediacodec"],
                 VideoCodec::ProRes4444 | VideoCodec::Vp9Alpha | VideoCodec::Mpeg4 => &[],
-            };
-        }
-        if cfg!(target_os = "ios") {
-            return match self {
-                VideoCodec::H264 => &["h264_videotoolbox"],
-                VideoCodec::Hevc => &["hevc_videotoolbox"],
-                VideoCodec::Av1
-                | VideoCodec::ProRes4444
-                | VideoCodec::Vp9Alpha
-                | VideoCodec::Mpeg4 => &[],
             };
         }
         match self {
@@ -652,7 +655,7 @@ impl Family {
 /// laptops where libcuda crashes that is the usual way to say so.
 fn switched_on(encoder_name: &str, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     let family = Family::of(encoder_name);
-    if !family.hardware() || cfg!(any(target_os = "android", target_os = "ios")) {
+    if !family.hardware() || cfg!(target_os = "android") {
         return true;
     }
     if var("CONCAT_HARDWARE_ENCODE").is_some_and(|value| value.to_string_lossy().trim() == "0") {
@@ -835,13 +838,56 @@ fn remember(encoder_name: &'static str, opened: bool) {
     }
 }
 
+/// Told of every encoder about to be opened for [`opens_here`], and then
+/// of what it answered: the helper process's way of saying where it is
+/// (see [`apart`]). Nobody, in the editor itself.
+static TOLD: OnceLock<fn(&str, Option<bool>)> = OnceLock::new();
+
+/// The encoder linked here whose name is `name`, as the name the answers
+/// are remembered under.
+/// Every encoder whose opening this process has found out, and whether it
+/// opened: what an export in a process of its own is handed, so it opens
+/// no encoder the probe already found does not, and asks no question twice.
+pub fn known_encoders() -> Vec<(String, bool)> {
+    opened_before()
+        .lock()
+        .map(|map| {
+            map.iter()
+                .map(|(name, opened)| ((*name).to_owned(), *opened))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Takes another process's word on whether `encoder_name` opens, as
+/// [`known_encoders`] gave it. A name this build does not link is ignored.
+pub fn assume_encoder(encoder_name: &str, opened: bool) {
+    if let Some(name) = linked_name(encoder_name) {
+        remember(name, opened);
+    }
+}
+
+fn linked_name(name: &str) -> Option<&'static str> {
+    VideoCodec::ALL
+        .iter()
+        .flat_map(|codec| [codec.encoders(true), codec.encoders(false)])
+        .flat_map(|names| names.iter().copied())
+        .find(|linked| *linked == name)
+}
+
 /// [`opens`], asked once per encoder and remembered for the process.
 fn opens_here(codec: VideoCodec, encoder_name: &'static str) -> bool {
     if let Some(answer) = probed(encoder_name) {
         return answer;
     }
+    if let Some(tell) = TOLD.get() {
+        tell(encoder_name, None);
+    }
     let answer = opens(codec, encoder_name);
     remember(encoder_name, answer);
+    if let Some(tell) = TOLD.get() {
+        tell(encoder_name, Some(answer));
+    }
     answer
 }
 
@@ -1086,8 +1132,8 @@ fn open_video(
     }
     // VideoToolbox reads a quality from the context alone, as `-q:v` puts
     // it there on the command line: a flag, and the quality as a lambda.
-    // Only Apple silicon's chip takes one; an Intel Mac's, an iPhone's and
-    // Apple's software encoder refuse it, and are told the bitrate the CRF
+    // Only Apple silicon's chip takes one; an Intel Mac's and Apple's
+    // software encoder refuse it, and are told the bitrate the CRF
     // would come to instead. CBR is the target as the average and as the
     // ceiling over a second.
     if family == Family::VideoToolbox && !average {
@@ -1110,9 +1156,15 @@ fn open_video(
             video.set_bit_rate(kbps as usize * 1000);
         }
     }
-    // MPEG-4 takes its quality the same way, as a quantiser. Two B-frames,
-    // and a keyframe every two seconds, so a scrub through a proxy decodes
-    // no more than that to reach a frame.
+    // MPEG-4 takes its quality the same way, as a quantiser. Every frame a
+    // keyframe, and so no B-frames: MPEG-4 is only ever a working copy - a
+    // proxy, a reversed clip - and a working copy is jumped about in. With
+    // a keyframe every two seconds, a scrub had to decode up to two seconds
+    // of pictures to show one; on a 1080x1920 phone clip that was 440 ms a
+    // jump. With every frame its own keyframe it is one decode, 1.6 ms at
+    // 540x960 on one thread of an i5-6400. The price is disk: that clip's
+    // 540x960 copy is 36 MB where a two-second GOP made it 7.7 MB - about
+    // 48 MB a minute - which a copy that exists to be scrubbed is worth.
     if encoder_name == "mpeg4" {
         if !average && !cbr {
             // SAFETY: `video` owns a live AVCodecContext, and `flags` is a
@@ -1125,15 +1177,28 @@ fn open_video(
                 i32::from(mpeg4_quantiser(options.crf)) * ffmpeg::sys::FF_QP2LAMBDA,
             );
         }
-        video.set_max_b_frames(2);
-        video.set_gop((fps.round().max(1.0) * 2.0) as u32);
+        video.set_max_b_frames(0);
+        video.set_gop(1);
     }
     // An average, on the context as well as in each encoder's own words:
     // the AV1 encoders read the target and the ceiling from there.
     if average {
         let kbps = ceiling(options.bitrate_kbps);
         video.set_bit_rate(kbps as usize * 1000);
-        video.set_max_bit_rate(kbps as usize * 1500);
+        // SVT accepts a maximum bitrate only in CRF mode.
+        if encoder_name != "libsvtav1" {
+            video.set_max_bit_rate(kbps as usize * 1500);
+        }
+        // Media Foundation reads its buffer off the context alone: two
+        // seconds of the target, as the GPUs' encoders are given.
+        if family == Family::MediaFoundation {
+            // SAFETY: `video` owns a live AVCodecContext, and
+            // `rc_buffer_size` is a plain field the encoder reads at open.
+            unsafe {
+                (*video.as_mut_ptr()).rc_buffer_size =
+                    i32::try_from(u64::from(kbps) * 2000).unwrap_or(i32::MAX);
+            }
+        }
     }
     let bitrate = format!("{}k", options.bitrate_kbps);
     // The average's ceiling, half again the target, and a buffer of two
@@ -1160,8 +1225,7 @@ fn open_video(
             "coder" => "cabac",
             "allow_skip_frames" => "0",
         },
-        // The context carries the target and the ceiling (above); the
-        // encoder runs its own VBR to them.
+        // The context carries the average bitrate target.
         "libsvtav1" if average => ffmpeg::dict! {
             "preset" => &svt_preset(&options.preset).to_string(),
         },
@@ -1253,9 +1317,19 @@ fn open_video(
                 "codec_name" => component,
             },
         },
-        // Microsoft's software encoder, through Media Foundation.
+        // Microsoft's software encoder, through Media Foundation. An
+        // average is held as a peak-constrained VBR: the target, the
+        // ceiling and the buffer on the context (above) are what it keeps
+        // to. Unconstrained VBR, the mode it had, ignores the ceiling and
+        // the buffer by definition, and holds to the target only loosely.
         _ if family == Family::MediaFoundation => ffmpeg::dict! {
-            "rate_control" => if cbr { "cbr" } else { "u_vbr" },
+            "rate_control" => if cbr {
+                "cbr"
+            } else if average {
+                "pc_vbr"
+            } else {
+                "u_vbr"
+            },
         },
         // The GPUs' own. Each is told the CRF as its own constant quality
         // in VBR - NVENC's CQ, Quick Sync's ICQ and AMF's QP all run on
@@ -1394,9 +1468,13 @@ pub struct Encoder {
     /// The range every converted frame is stamped with, matching the
     /// stream's tag and the scaler's conversion.
     color_range: ffmpeg::color::Range,
-    /// The frames are sixteen bits a channel, Rec. 2020 with the transfer
-    /// applied (an HDR file), rather than eight-bit sRGB.
+    /// The frames are sixteen bits a channel - Rec. 2020 with the transfer
+    /// applied for an HDR file, gamma-encoded Rec. 709 for a ten-bit SDR
+    /// one - rather than eight-bit sRGB.
     deep: bool,
+    /// The file is SDR: a frame of the other depth than `deep` is widened
+    /// or narrowed to fit rather than refused.
+    sdr: bool,
     /// A PQ file's light, measured as it is written, for the metadata the
     /// file carries once it is finished.
     light: Option<LightLevel>,
@@ -1802,7 +1880,11 @@ impl Encoder {
             .map(|stream| stream.time_base())
             .unwrap_or(time_base);
 
-        let deep = hdr.is_some();
+        // Sixteen bits a channel in for an HDR file, and for an SDR file
+        // written at ten bits: eight would leave its two lower bits empty,
+        // and the banding a ten-bit file is asked for to be rid of with
+        // them. A file with alpha takes its eight-bit RGBA as it did.
+        let deep = hdr.is_some() || matches!(pixel_format, Pixel::YUV420P10LE | Pixel::P010LE);
         let mut scaler = scaling::Context::get(
             if deep { Pixel::RGBA64LE } else { Pixel::RGBA },
             width,
@@ -1820,7 +1902,7 @@ impl Encoder {
         // SAFETY: `scaler` owns a live SwsContext; the coefficient tables
         // are static and the call only sets fields on the context.
         unsafe {
-            let coefficients = ffmpeg::sys::sws_getCoefficients(if deep {
+            let coefficients = ffmpeg::sys::sws_getCoefficients(if hdr.is_some() {
                 ffmpeg::sys::SWS_CS_BT2020
             } else {
                 ffmpeg::sys::SWS_CS_ITU709
@@ -1852,6 +1934,7 @@ impl Encoder {
             hardware,
             color_range: options.color_range.as_ffmpeg(),
             deep,
+            sdr: hdr.is_none(),
             light: pq.then(LightLevel::new),
             takes: match pixel_format {
                 _ if deep => None,
@@ -1864,6 +1947,12 @@ impl Encoder {
                 full_range: options.color_range == ColorRange::Full,
             }),
         })
+    }
+
+    /// Whether the encoder takes its frames sixteen bits a channel: an HDR
+    /// file, or an SDR one written at ten bits.
+    pub fn takes_deep(&self) -> bool {
+        self.deep
     }
 
     /// Which FFmpeg encoder is doing the work, e.g. "hevc_videotoolbox".
@@ -2160,18 +2249,27 @@ impl FrameSink for Encoder {
             });
         }
 
+        // An SDR file takes either depth: the CPU's compositor, stepping
+        // in for a GPU that was lost, draws eight bits where a ten-bit file
+        // is fed sixteen, and the frame is widened rather than the export
+        // stopped. An HDR file's frames are its signal, and only those.
         let deep = frame.depth() == Depth::Sixteen;
-        if deep != self.deep {
+        let fits = if self.sdr {
+            !deep || frame.signal() == Signal::Sdr
+        } else {
+            deep
+        };
+        if !fits {
             return Err(Error::Io {
                 path: self.path.clone(),
                 source: std::io::Error::other(if self.deep {
                     "an HDR file takes sixteen-bit frames"
                 } else {
-                    "an SDR file takes eight-bit frames"
+                    "an SDR file takes eight-bit SDR frames"
                 }),
             });
         }
-        let (pixel, bytes) = if deep {
+        let (pixel, bytes) = if self.deep {
             (Pixel::RGBA64LE, 8)
         } else {
             (Pixel::RGBA, 4)
@@ -2180,9 +2278,23 @@ impl FrameSink for Encoder {
         {
             let stride = rgba.stride(0);
             let row = self.width as usize * bytes;
+            let source_row = self.width as usize * if deep { 8 } else { 4 };
             let data = rgba.data_mut(0);
-            for (y, source) in frame.pixels().chunks_exact(row).enumerate() {
-                data[y * stride..y * stride + row].copy_from_slice(source);
+            for (y, source) in frame.pixels().chunks_exact(source_row).enumerate() {
+                let target = &mut data[y * stride..y * stride + row];
+                if deep == self.deep {
+                    target.copy_from_slice(source);
+                } else if self.deep {
+                    // A byte across sixteen bits: 255 is 65535.
+                    for (to, &from) in target.chunks_exact_mut(2).zip(source) {
+                        to.copy_from_slice(&(u16::from(from) * 257).to_le_bytes());
+                    }
+                } else {
+                    for (to, from) in target.iter_mut().zip(source.chunks_exact(2)) {
+                        let level = u32::from(u16::from_le_bytes([from[0], from[1]]));
+                        *to = ((level + 128) / 257) as u8;
+                    }
+                }
             }
         }
         if let Some(light) = &mut self.light {
@@ -2519,6 +2631,35 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn average_av1_export_uses_svt_when_available() {
+        ffi::init();
+        if encoder::find_by_name("libsvtav1").is_none() {
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("concat-av1-average-{}.mp4", std::process::id()));
+        let options = EncodeOptions {
+            codec: VideoCodec::Av1,
+            rate_mode: RateMode::Average,
+            bitrate_kbps: 4000,
+            hardware: false,
+            ..EncodeOptions::default()
+        };
+        let mut encoder =
+            Encoder::create(&path, 320, 180, FrameRate::FILM, &options).expect("opens AV1");
+        assert_eq!(encoder.encoder_name(), "libsvtav1");
+        encoder
+            .write_frame(&Frame::black(320, 180))
+            .expect("writes");
+        encoder.finish().expect("finishes");
+        // Let go of the file before removing it: Windows refuses to delete a
+        // file a handle still holds (os error 32), and the encoder holds its
+        // output until it is dropped.
+        drop(encoder);
+        let _ = std::fs::remove_file(path);
     }
 
     /// An average-bitrate export, the export sheet's: busy pictures come
@@ -2932,9 +3073,9 @@ mod tests {
         }
     }
 
-    /// Every codec has an encoder listed for every platform but AV1 on
-    /// iOS, and a phone lists its hardware alone, whatever `hardware` says:
-    /// its FFmpeg has nothing else.
+    /// Every codec has an encoder listed for every platform, and a phone
+    /// lists its hardware alone, whatever `hardware` says: its FFmpeg has
+    /// nothing else.
     #[test]
     fn a_phone_is_asked_for_its_own_hardware() {
         for codec in VideoCodec::ALL {
@@ -2950,15 +3091,13 @@ mod tests {
                     assert!(!names.is_empty(), "{codec:?}");
                 } else if cfg!(target_os = "android") {
                     assert!(names.iter().all(|name| name.ends_with("_mediacodec")));
-                } else if cfg!(target_os = "ios") {
-                    assert!(names.iter().all(|name| name.ends_with("_videotoolbox")));
                 } else {
                     assert!(!names.is_empty(), "{codec:?}");
                 }
             }
             // A desktop has a software encoder behind any hardware one, so
             // what is linked is what can be encoded.
-            if !cfg!(any(target_os = "android", target_os = "ios")) {
+            if !cfg!(target_os = "android") {
                 assert_eq!(codec.encodable(), codec.available(), "{codec:?}");
             }
         }
@@ -3064,7 +3203,7 @@ mod tests {
                     .map(|(_, value)| std::ffi::OsString::from(value))
             }
         }
-        let desktop = !cfg!(any(target_os = "android", target_os = "ios"));
+        let desktop = !cfg!(target_os = "android");
         assert!(switched_on("hevc_nvenc", env(&[])));
         assert!(switched_on(
             "libx265",
@@ -3090,8 +3229,7 @@ mod tests {
     }
 
     /// On a Mac, the fallback H.264 encoder for an FFmpeg without x264
-    /// opens with the settings it is handed, and the iPhone's H.264 is the
-    /// same encoder.
+    /// opens with the settings it is handed.
     #[test]
     fn the_hardware_h264_encoder_opens() {
         ffi::init();
@@ -3167,6 +3305,71 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(format, Pixel::YUV420P10LE);
         assert_eq!(profile, ffmpeg::sys::AV_PROFILE_HEVC_MAIN_10);
+    }
+
+    /// An SDR file written at ten bits takes its frames sixteen bits a
+    /// channel, so its lower two bits hold the picture rather than nothing,
+    /// and still takes an eight-bit frame - the CPU's, drawing for a lost
+    /// GPU - widened. An eight-bit file takes a sixteen-bit SDR frame
+    /// narrowed. An HDR frame is refused by an SDR file of either depth.
+    #[test]
+    fn a_ten_bit_sdr_file_takes_sixteen_bits_and_either_depth_fits() {
+        let deep_frame = |signal: Signal| {
+            let level = (100.5 / 255.0 * 65535.0) as u16;
+            let pixel: Vec<u8> = [level, level, level, u16::MAX]
+                .iter()
+                .flat_map(|channel| channel.to_le_bytes())
+                .collect();
+            Frame::from_rgba64(64, 64, pixel.repeat(64 * 64), signal).expect("a deep frame")
+        };
+        let open = |ten_bit: bool, name: &str| {
+            let path = std::env::temp_dir().join(format!("concat-encode-deep-sdr-{name}.mp4"));
+            let options = EncodeOptions {
+                codec: VideoCodec::Hevc,
+                ten_bit,
+                hardware: true,
+                ..EncodeOptions::default()
+            };
+            Encoder::create(&path, 64, 64, FrameRate::THIRTY, &options)
+                .ok()
+                .map(|encoder| (encoder, path))
+        };
+        if let Some((mut encoder, path)) = open(true, "ten") {
+            if encoder.takes_deep() {
+                encoder
+                    .write_frame(&deep_frame(Signal::Sdr))
+                    .expect("takes sixteen bits");
+                encoder
+                    .write_frame(&Frame::black(64, 64))
+                    .expect("widens eight bits");
+                assert!(
+                    encoder.write_frame(&deep_frame(Signal::Hlg)).is_err(),
+                    "an HDR frame is not an SDR file's"
+                );
+                encoder.finish().expect("finishes");
+                drop(encoder);
+                let (_, _, _, _, _, format, _) = tags_of(&path);
+                assert_eq!(format, Pixel::YUV420P10LE, "a ten-bit file");
+            } else {
+                eprintln!(
+                    "{} writes HEVC in eight bits here; skipped",
+                    encoder.encoder_name()
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        } else {
+            eprintln!("no ten-bit HEVC encoder opens here; skipped");
+        }
+        let (mut encoder, path) = open(false, "eight").expect("an eight-bit HEVC encoder opens");
+        assert!(!encoder.takes_deep());
+        encoder
+            .write_frame(&deep_frame(Signal::Sdr))
+            .expect("narrows sixteen bits");
+        encoder
+            .write_frame(&Frame::black(64, 64))
+            .expect("takes eight bits");
+        encoder.finish().expect("finishes");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// MPEG-4 is held to the quantiser its CRF comes to: the encoder takes

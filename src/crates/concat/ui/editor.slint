@@ -9,7 +9,9 @@ import {
 import {
     CurveData, CurveGroupData, WheelData, WheelGroupData,
 } from "inspector/grading.slint";
-import { MediaFilter, MediaItemData, TextPresetData } from "workspace/media-pane.slint";
+import {
+    MediaFilter, MediaItemData, TemplateCardData, TextPresetData,
+} from "workspace/media-pane.slint";
 import { CaptionsSheetData } from "dialogs/captions.slint";
 import { DockDivider, DockSide, SeatBox } from "dock.slint";
 import { PaneKind } from "workspace/pane-switcher.slint";
@@ -71,6 +73,7 @@ export global Editor {
 
     // ── the library ──
     in-out property <[MediaItemData]> media;
+    in-out property <[TemplateCardData]> templates;
     in-out property <int> media-count-all;
     in-out property <int> media-count-video;
     in-out property <int> media-count-audio;
@@ -90,7 +93,9 @@ export global Editor {
     callback import-media();
     callback media-filter-changed(filter: MediaFilter);
     callback media-sort-changed(index: int);
-    callback media-select(id: int, additive: bool);
+    callback media-select(id: int, toggle: bool, range: bool);
+    /// The media bin took a press; Ctrl+A selects its cards (#696).
+    callback media-focused();
     /// A marquee closed over the bin's grid, as the block of cells it caught.
     /// See MediaGrid.band-selected: the grid is placed by arithmetic, so the
     /// panel resolves the geometry and Rust only maps cells back to rows.
@@ -99,18 +104,11 @@ export global Editor {
     callback media-remove(id: int);
     callback media-remove-selected();
     callback media-activate(id: int);
-    /// The phone's Add: what is picked, in the order it was picked, onto
-    /// the main lane at the playhead - or after its last clip, `at-end`.
-    callback media-add-picked(at-end: bool);
-    /// The phone's Media sheet opened: nothing is picked yet.
-    callback media-clear-picks();
     /// Right-click on a card in the bin: Rust fills `menu-items` for the
     /// file and bumps `menu-token`, the same round trip as `clip-context`.
     callback media-context(id: int);
 
     // library catalogue pages
-    /// The looks the Text page offers, published once.
-    in-out property <[TextPresetData]> text-presets;
     /// The Latin presets, for the desktop's Styles shelf.
     in-out property <[TextPresetData]> style-presets;
     /// The presets for other writing, for its Languages shelf.
@@ -134,6 +132,7 @@ export global Editor {
     in-out property <string> library-audition;
     callback library-apply-audio(effect-id: string);
     callback library-save-template();
+    callback library-use-template(path: string);
     /// Adjustments page: import `.cube` tables as looks of the user's own,
     /// which its LUTs shelf lists.
     callback library-import-lut();
@@ -207,6 +206,7 @@ export global Editor {
     callback beats-on-changed(on: bool);
     callback beats-marks-changed(index: int);
     callback beats-cut();
+    callback beats-arrange();
     /// The Library's sound-effect shelf: `catalogue-audio` less the three
     /// treatments, which live as switches under Basic > Treatments.
     in-out property <[CatalogueEntryData]> catalogue-audio-library;
@@ -263,6 +263,8 @@ export global Editor {
     callback chain-move-by(audio: bool, index: int, delta: int);
     callback chain-remove(audio: bool, index: int);
     callback chain-set-param(audio: bool, index: int, key: string, value: float);
+    /// One treatment on or off for every clip of a batch of sounds (#1022).
+    callback treatment-batch(id: string, on: bool);
 
     in-out property <[EffectData]> video-effects;
     in-out property <[EffectData]> audio-effects;
@@ -307,6 +309,17 @@ export global Editor {
     /// what it landed on — a picture starts a move, empty stage clears the
     /// selection — the way `clip-pressed` does for the lanes.
     callback stage-pressed(x: float, y: float, additive: bool);
+    /// A double-click on the stage, where `stage-pressed` is. On a title
+    /// Rust changes `words-edit-token`; on anything else it does nothing.
+    callback stage-double-pressed(x: float, y: float);
+    /// Whether a point off the frame, in fractions of it, is on a picture
+    /// a press there would take: one that is selected, since off the frame
+    /// only a selected picture's outline is there to be seen.
+    pure callback stage-hit(x: float, y: float) -> bool;
+    /// A title was double-clicked on the stage: the inspector turns to its
+    /// words and the field takes the caret, so the next key types into the
+    /// title. The token changes with every such double-click.
+    in-out property <int> words-edit-token;
     /// A press on one of a selected box's grips: 0..3 are its corners,
     /// clockwise from top-left, 4 is the rotation handle above it, and
     /// 5..8 are the edges' midpoints, top, right, bottom, left.
@@ -356,6 +369,12 @@ export global Editor {
     in-out property <[ClipData]> clips;
     in-out property <TimelineTool> tool;
     in-out property <bool> snap;
+    /// The playhead scrubs in steps: to the timeline's start, clip edges,
+    /// shown beats and the selected clip's keys when one is near, and to
+    /// the nearest step Settings chose - a frame, until it is changed -
+    /// everywhere else. A remembered preference, which Rust owns; the
+    /// toolbar's button flips it.
+    in-out property <bool> playhead-snap: true;
     /// The magnetic timeline: a delete or a trim closes the gap it would
     /// leave. A remembered preference, which Rust owns; the tray's button
     /// and the Settings switch both show it.
@@ -371,6 +390,35 @@ export global Editor {
     /// The VU meters at the timeline's right edge. A remembered
     /// preference, which Rust owns; the tray's meter button flips it.
     in-out property <bool> meters-shown: true;
+    /// A click on a clip or an empty lane sends the playhead there. Off,
+    /// the ruler alone moves it. A remembered preference, which Rust owns;
+    /// its switch is in Settings.
+    in-out property <bool> click-moves-playhead: true;
+    /// The full-screen preview: the monitor has the whole window and the
+    /// window the whole screen. The seats say the same thing - there is
+    /// one, the monitor's - and this is for what is not a seat: the title
+    /// strip goes, and the monitor draws without its header. Rust owns it;
+    /// `shortcut("preview-full")` flips it.
+    in-out property <bool> preview-full;
+    /// A picture is being cropped on the monitor, and whether the one
+    /// thing selected is a picture that can be. Rust owns both;
+    /// `shortcut("crop")` flips the first.
+    in property <bool> stage-cropping;
+    in property <bool> stage-croppable;
+    /// The shape the crop frame is held to, as the monitor lists them:
+    /// free first, then the source's own, then the set ones. Rust's to
+    /// set; in-out only so the list that shows it can be bound both ways
+    /// and still hear Rust put it back to free.
+    in-out property <int> stage-crop-shape;
+    callback crop-shape-changed(index: int);
+    /// The crop taken off: the whole source back around what is shown.
+    callback crop-reset();
+    /// The platform's command key - Ctrl, or ⌘ on a Mac - is down: a
+    /// picture's grips on the monitor trim while it is, and its frame says
+    /// so. Kept by the window's key handler, and put right by the monitor
+    /// from the pointer, since a key let go in another window is never
+    /// heard here.
+    in-out property <bool> command-held;
     /// The preview axis: the monitor shows the frame under the pointer as
     /// it crosses the lanes, the playhead staying put. A remembered
     /// preference, which Rust owns; `preview-axis-audio` is whether the
@@ -384,6 +432,8 @@ export global Editor {
     in-out property <bool> can-undo;
     in-out property <bool> can-redo;
     in-out property <string> merge-blocked-because;
+    /// Merge's own words: what it does, or how far a running one has got
+    /// and that pressing it again stops it.
     in-out property <string> merge-label;
     /// What the selection offers the tray's sound and word tools: one clip
     /// with sound for Captions to start on, one title for Speak to read.
@@ -413,6 +463,7 @@ export global Editor {
     callback tab-added();
     callback tool-changed(tool: TimelineTool);
     callback snap-changed(snap: bool);
+    callback playhead-snap-changed(on: bool);
     callback magnetic-changed(on: bool);
     callback linkage-changed(on: bool);
     callback pan-changed(on: bool);
@@ -444,12 +495,12 @@ export global Editor {
     in-out property <bool> recording;
     /// Which of the tray's panels are up, so their buttons read as on.
     in-out property <bool> captions-open;
-    /// Captions as the Library's Text & Captions page shows them on a desk:
+    /// Captions as the Library's Captions page shows them on a desk:
     /// the same data and answers as the phone's sheet (see CaptionsForm).
     in-out property <CaptionsSheetData> captions-sheet;
     in-out property <[string]> caption-models;
     in-out property <[string]> caption-languages;
-    /// Bumped when the library should turn to Text & Captions > Captions:
+    /// Bumped when the library should turn to the Captions page:
     /// the tray's Captions button, or Generate captions on a clip's menu.
     in-out property <int> captions-jump-token;
     /// The library's Captions page came into view, or went out of it.
@@ -459,12 +510,11 @@ export global Editor {
     callback captions-text-edited(text: string);
     callback captions-model-changed(index: int);
     callback captions-language-changed(index: int);
-    callback captions-placement-changed(index: int);
-    callback captions-size-changed(index: int);
+    callback captions-split-changed(index: int);
     callback captions-begin();
     callback captions-cancel();
-    callback captions-import-srt();
-    callback captions-export-srt();
+    callback captions-subtitles-in();
+    callback captions-subtitles-out();
     in-out property <bool> speech-open;
     in-out property <bool> voiceover-open;
     /// The microphone while the voiceover panel is open, as positions
@@ -487,12 +537,6 @@ export global Editor {
     /// decides which clips are worth publishing.
     callback lanes-resized(width: float);
     callback scrubbed(seconds: float);
-    /// A finger landed on a phone's lanes, or two began a pinch: a glide
-    /// still running stops.
-    callback finger-held();
-    /// The finger dragging a phone's lanes along the cut let go: they
-    /// carry on at its speed and run down.
-    callback finger-lifted();
     /// A ruler diamond was dragged: every key at `from` moves to `to`.
     callback key-mark-moved(from: float, to: float);
     /// A ruler diamond was clicked: the Keyframes pane comes up if it is

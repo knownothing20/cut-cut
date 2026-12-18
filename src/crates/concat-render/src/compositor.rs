@@ -46,8 +46,11 @@ pub trait Compositor {
     }
 
     /// The oldest frame [`Compositor::submit`] started, once it is drawn;
-    /// `None` when none is on its way. A frame the device failed comes back
-    /// black, and [`Compositor::lost`] says so, as after `render`.
+    /// `None` when none is on its way. A frame on a device that was lost
+    /// comes back black, and [`Compositor::lost`] says so, as after
+    /// `render`. A frame that failed on a device that is still there comes
+    /// back as `None` with every frame after it let go: the caller draws
+    /// them again, in order, with `render`.
     fn collect(&mut self) -> Option<Drawn> {
         None
     }
@@ -84,6 +87,13 @@ pub trait Compositor {
     /// eight bits for an SDR one. A compositor that cannot does nothing,
     /// and its frames stay SDR.
     fn deliver_hdr(&mut self, _on: bool) {}
+
+    /// From here on, frames that are not for an HDR file come back sixteen
+    /// bits a channel - gamma-encoded Rec. 709, an HDR timeline rolled off
+    /// first - for an SDR file written at ten bits, opaque. A compositor
+    /// that cannot does nothing, and its frames stay eight bits, which the
+    /// encoder widens.
+    fn deliver_deep_sdr(&mut self, _on: bool) {}
 
     /// Whether the device this draws on has been lost - a reset, a hang, a
     /// driver gone - after which every frame it hands back is black. An

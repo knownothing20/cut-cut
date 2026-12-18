@@ -15,18 +15,18 @@ impl Studio {
         let opened = self.open_project_timed(info);
         match &opened {
             Ok(()) => {
-                if let Some(session) = &self.session {
-                    let timeline = session.project().active();
-                    let tracks = match timeline.tracks.len() {
+                if self.session.is_some() {
+                    let doc = self.committed();
+                    let tracks = match doc_view::lanes(doc).len() {
                         1 => "1 track".to_owned(),
                         count => format!("{count} tracks"),
                     };
                     log::info!(
                         "project: opened {name} in {} · {tracks}, {}, {}",
                         concat_log::span(began.elapsed()),
-                        clips_of(timeline.clips.len()),
+                        clips_of(doc_view::items(doc).len()),
                         concat_log::span(std::time::Duration::from_secs_f64(
-                            timeline.duration().max(0.0)
+                            doc_view::secs(doc_view::duration(doc)).max(0.0)
                         )),
                     );
                 }
@@ -39,6 +39,14 @@ impl Studio {
                 };
                 log::error!("project: opening {name} failed: {error}; {left}");
             }
+        }
+        // A Text to speech pane the layout brought back, or one the last
+        // project left up, opens on this project's selection and bin.
+        if opened.is_ok() && self.dock.contains(crate::ui::PaneKind::Speech) && !self.speech.running
+        {
+            self.handle(crate::panes::Msg::Speech(
+                crate::panes::speech::SpeechMsg::Open,
+            ));
         }
         opened
     }
@@ -59,6 +67,29 @@ impl Studio {
             );
         })?;
         self.open_project(info)
+    }
+
+    /// Starts a new project from a saved template, asking for one file for
+    /// each placeholder slot before unpacking it.
+    pub fn use_template(&mut self, path: &str) {
+        let Some(info) = self
+            .saved_templates
+            .iter()
+            .find(|template| template.path == path)
+            .cloned()
+        else {
+            self.notify(&t("studio.templateNoLongerAvailable"), true);
+            return;
+        };
+        // Trimmed as the sheet's Create trims it: a space around the folder
+        // is never part of it.
+        let location = self.start.location.trim().to_owned();
+        if location.is_empty() {
+            self.notify(&t("start.chooseWhereProjectFolder"), true);
+            return;
+        }
+        let name = next_template_project_name(&info.name, &location);
+        choose_template_slots(info, location, name, 0, Vec::new());
     }
 
     /// [`Studio::open_project`], which says how it went.
@@ -122,16 +153,14 @@ impl Studio {
                 // as a range they no longer are, go now: nothing else
                 // sweeps cache/proxy.
                 let project_dir = std::path::Path::new(session.path());
-                let kept: HashSet<std::path::PathBuf> = session
-                    .project()
-                    .media
-                    .iter()
-                    .filter_map(|item| {
+                let document = session.document();
+                let kept: HashSet<std::path::PathBuf> = doc_view::bin(&document)
+                    .filter_map(|(_, item)| {
                         concat_host::proxy::path_for(
                             project_dir,
                             &item.path,
-                            item.color_range.map(concat_export::engine_range),
-                            item.color_space.is_hdr(),
+                            item.range.as_ref().and_then(concat_export::engine_range),
+                            matches!(item.color, model::ColorSpace::Hlg | model::ColorSpace::Pq),
                         )
                     })
                     .collect();
@@ -143,10 +172,12 @@ impl Studio {
                     );
                 }
                 self.session = Some(session);
-                // The relink dialog belongs to the project that opened it;
-                // this project's own check follows below.
-                self.relink = Default::default();
+                self.refresh_document();
                 self.unread_pending = None;
+                // The dialog starts this project blank: nothing put off in
+                // another is carried in, and what this one cannot find is
+                // asked about below.
+                self.relink = Default::default();
                 crate::host::next_project_epoch();
                 self.forget_art();
                 self.art_failed.clear();
@@ -156,6 +187,18 @@ impl Studio {
                 self.dirty = false;
                 self.project_name = info.name.clone();
                 self.export.name = projects::folder_name(&info.name);
+                // Destination: a Browse pick remembered for this project, or
+                // the project folder - also when the pick has since gone (a
+                // drive unplugged, a folder deleted), so an export is never
+                // sent somewhere it cannot be written. Resolution is set when
+                // the sheet opens.
+                self.export.folder = self
+                    .prefs
+                    .export_folders
+                    .get(&info.path)
+                    .filter(|folder| std::path::Path::new(folder.as_str()).is_dir())
+                    .cloned()
+                    .unwrap_or_else(|| info.path.clone());
                 self.selection.clear();
                 self.transition_selected = None;
                 self.media.selected.clear();
@@ -179,14 +222,11 @@ impl Studio {
                 self.ensure_stabilizers();
                 self.ensure_voices();
                 self.ensure_regions();
+                self.follow_transcript();
 
                 // Effects this build no longer has, named once as the project
                 // opens: their links stay in the clips, marked not installed.
-                let retired = self
-                    .session
-                    .as_ref()
-                    .map(|session| retired_effects(session.project()))
-                    .unwrap_or_default();
+                let retired = retired_effects(self.committed());
                 if !retired.is_empty() {
                     self.notify(&tf("studio.retiredEffects", &[&retired.join(", ")]), false);
                 }
@@ -203,37 +243,22 @@ impl Studio {
                         false,
                     );
                 }
-                // Clips that played backwards or moved by a preset in an
-                // earlier version, which this one does not read: named,
-                // with the way back where there is one.
-                let retired = self
-                    .session
-                    .as_ref()
-                    .map(|session| session.retired().clone())
-                    .unwrap_or_default();
-                if !retired.reversed.is_empty() {
-                    self.notify(
-                        &tf("studio.clipsNowForwards", &[&few(&retired.reversed)]),
-                        false,
-                    );
-                }
-                if !retired.animated.is_empty() {
-                    self.notify(
-                        &tf("studio.clipsLostAnimations", &[&few(&retired.animated)]),
-                        false,
-                    );
-                }
                 // Parts of the file this build cannot read - from a newer
                 // Concat, or damaged - are kept in it unchanged, and the
                 // person told once, after the other notices of this open.
-                let unread = self
-                    .session
-                    .as_ref()
-                    .and_then(|session| unread_notice(session.unread()));
+                // A project of an earlier Concat, just made into one of
+                // this one, is said instead: its document is new, so it
+                // has nothing unread.
+                let unread = self.session.as_ref().and_then(|session| {
+                    session
+                        .imported()
+                        .map(earlier_notice)
+                        .or_else(|| unread_notice(session.notes()))
+                });
 
                 // Log missing media to file for debugging
-                if let Some(session) = &self.session {
-                    let missing = session.project().missing_media();
+                if self.session.is_some() {
+                    let missing = crate::panes::relink::missing_media(self.committed());
                     if !missing.is_empty() {
                         let log_path = std::path::Path::new(&info.path)
                             .join("cache")
@@ -273,44 +298,85 @@ impl Studio {
         }
     }
 
-    /// Looks for media the open project can no longer find, and opens the
-    /// relink dialog on whatever is missing that the user has not already
-    /// dismissed.
+    /// Looks again for the files the open project uses, now the window is
+    /// back in front: one moved, renamed or deleted in another program
+    /// meanwhile is asked about on the person's return, not at the next
+    /// open, while the preview fails on it unexplained. Nothing on the
+    /// launch screen.
     ///
-    /// Runs when the window is brought back to the front - the moment a
-    /// person returns from moving a file - since the check
-    /// [`Studio::open_project`] makes cannot see a file that went away
-    /// afterwards: the bin and the timeline keep the item, the preview
-    /// only fails to read it, and nothing else would say why.
-    ///
-    /// Returns whether the dialog changed, so the caller publishes only
-    /// when there is something new to show.
-    pub fn check_missing_media(&mut self) -> bool {
+    /// The files are looked for on a worker. A network share gone away or
+    /// a disk asleep holds each look for seconds, and the window froze for
+    /// that long every time it was brought back. One look runs at a time:
+    /// a return while one runs asks for one more after it, never a queue.
+    /// What a look finds lands only while its project is still the open
+    /// one, and is published only when it changes the dialog.
+    pub fn look_for_lost_media(&mut self) {
         if self.on_start || self.session.is_none() {
-            return false;
+            return;
         }
-        let missing = self
-            .session
-            .as_ref()
-            .map(|session| session.project().missing_media())
-            .unwrap_or_default();
-        let before: Vec<String> = self
-            .relink
-            .items
-            .iter()
-            .map(|item| item.id.clone())
+        let epoch = crate::host::project_epoch();
+        if let Some(running) = self
+            .lost_look
+            .as_mut()
+            .filter(|running| running.epoch == epoch)
+        {
+            running.again = true;
+            return;
+        }
+        self.lost_look = Some(LostLook {
+            epoch,
+            again: false,
+        });
+        let files = crate::panes::relink::files_to_look_for(self.committed());
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown = Arc::clone(&changed);
+        crate::host::spawn_in_project_publishing(
+            move || crate::panes::relink::not_on_disk(files),
+            move |studio, _, _, lost| {
+                let again = studio
+                    .lost_look
+                    .take()
+                    .is_some_and(|finished| finished.again);
+                let moved = studio.lay_lost_media(lost);
+                shown.store(moved, std::sync::atomic::Ordering::Relaxed);
+                if again {
+                    studio.look_for_lost_media();
+                }
+            },
+            move |studio, app, models| {
+                if changed.load(std::sync::atomic::Ordering::Relaxed) {
+                    studio.publish(app, models);
+                }
+            },
+        );
+    }
+
+    /// What a look found lost, laid over the Missing Media dialog (see
+    /// `RelinkPane::recheck`). True when the dialog opened, closed or now
+    /// lists other files: nothing else a look changes is drawn.
+    fn lay_lost_media(&mut self, lost: Vec<crate::panes::relink::MissingMedia>) -> bool {
+        // The bin may have moved on while the look ran: a file relinked or
+        // removed meanwhile is not lost under the path it was looked for at.
+        let doc = self.committed();
+        let lost: Vec<crate::panes::relink::MissingMedia> = lost
+            .into_iter()
+            .filter_map(|mut file| {
+                let media = doc_view::parse::<MediaId>(&file.id)
+                    .and_then(|id| doc_view::media(doc, id))
+                    .filter(|media| !media.placeholder && media.path == file.path)?;
+                file.name.clone_from(&media.name);
+                Some(file)
+            })
             .collect();
-        let was_open = self.relink.open;
+        let shown = |pane: &crate::panes::relink::RelinkPane| {
+            let ids: Vec<String> = pane.items.iter().map(|item| item.id.clone()).collect();
+            (pane.open, ids)
+        };
+        let before = shown(&self.relink);
         self.handle(crate::panes::Msg::Relink(
-            crate::panes::relink::RelinkMsg::Recheck(missing),
+            crate::panes::relink::RelinkMsg::Recheck(lost),
         ));
-        let after: Vec<String> = self
-            .relink
-            .items
-            .iter()
-            .map(|item| item.id.clone())
-            .collect();
-        self.relink.open != was_open || before != after
+        shown(&self.relink) != before
     }
 
     /// Clears all cached artwork and waveforms from the current project.
@@ -332,14 +398,11 @@ impl Studio {
 
     /// Saves, then closes the session and returns to the launch screen.
     ///
-    /// A save that fails returns its reason and stops short of the close:
-    /// the session, its running jobs and the autosave timer are left as they
-    /// were, so a caller that was about to hide the window or quit can keep
-    /// it up rather than drop unsaved work on the floor. Not untouched, to be
-    /// exact - the close flushes a half-typed commit and pauses playback
-    /// before it saves, and a failed save leaves those two as done. What a
-    /// failure does not reach is the teardown: the worker cancellations, the
-    /// job lists, the autosave timer and the session itself.
+    /// The save is made here and now, on this thread, and nothing is let
+    /// go unless it landed: a save that fails keeps the project open - its
+    /// session, its edits, its history and its jobs - says why in a
+    /// notice, and gives the reason back to the way out that asked, which
+    /// may offer to quit without it.
     pub fn close_project(&mut self) -> Result<(), String> {
         self.save_and_release().inspect_err(|error| {
             self.notify(&tf("studio.couldNotSave", &[error]), true);
@@ -363,17 +426,16 @@ impl Studio {
             ));
         }
         self.pause();
-        // Saved before the workers are cancelled: a close that cannot be
-        // written is not a close, and the jobs it would have stopped are
-        // not ours to throw away.
+        // Captured after every autosave still on its way, so one that
+        // reaches the disk later is passed over rather than put back.
         if let Some(session) = self.session.as_mut() {
-            let (path, document) = session.prepare_save(None);
-            let ticket = projects::ticket();
-            if let Err(error) = projects::save_ordered(&path, &document, ticket) {
+            let pending = session.prepare_save(None);
+            if let Err(error) = concat_host::session::write_save(&pending) {
                 log::error!(
                     "project: saving {} to close it failed: {error}; it stays open",
                     self.project_name
                 );
+                self.dirty = true;
                 return Err(error);
             }
         }
@@ -403,10 +465,11 @@ impl Studio {
         self.enhance_previewing = None;
         self.enhance_ticked.clear();
         self.reverse_jobs.clear();
-        self.cancel_merge();
+        self.let_merge_go();
         self.cutout_jobs.clear();
         self.stabilize_jobs.clear();
         self.stabilize_retry.clear();
+        self.failed_analyses.clear();
         self.cancel_voices();
         self.region_job = None;
         self.picking = None;
@@ -415,12 +478,16 @@ impl Studio {
         // edit just made may have moved its first frame and its length.
         // The old poster stays up until the new one replaces it.
         if let Some(session) = self.session.as_ref() {
-            self.lengths.remove(session.path());
+            self.cards.remove(session.path());
         }
         if let Some(session) = self.session.as_ref() {
             self.host.open_projects.release(session.path());
         }
         self.session = None;
+        self.refresh_document();
+        // No question about this project's files stays up over the launch
+        // screen, and none of its answers outlive it.
+        self.relink = Default::default();
         // Whatever a worker still brings back for this project is dropped
         // at delivery; the sheets that were waiting on one stop waiting.
         crate::host::next_project_epoch();
@@ -429,12 +496,10 @@ impl Studio {
         self.art_stamp = None;
         self.proxied.clear();
         self.captions.running = false;
+        self.transcript.forget();
         self.captions.pace = Default::default();
         self.speech.running = false;
         self.speech.pace = Default::default();
-        // No dialog about files the project that just closed could not
-        // find stays up over the launch screen.
-        self.relink = Default::default();
         self.source = None;
         // A take running as the project closes without a save - Quit
         // without saving - stops, keeping its file for the next open to
@@ -460,15 +525,15 @@ impl Studio {
         self.recents = projects::recents(&self.host.dirs.config);
     }
 
-    /// Posters, and the running time, for the recents not yet looked at,
-    /// read on a worker. A missing folder has neither to give.
+    /// Posters, the running time and the size on disk, for the recents not
+    /// yet looked at, read on a worker. A missing folder has none to give.
     pub(super) fn request_posters(&mut self) {
         let wanted: Vec<String> = self
             .recents
             .iter()
             .filter(|recent| recent.present)
             .map(|recent| recent.info.path.clone())
-            .filter(|path| !self.lengths.contains_key(path) && !self.posters_pending.contains(path))
+            .filter(|path| !self.cards.contains_key(path) && !self.posters_pending.contains(path))
             .collect();
         for path in wanted {
             self.posters_pending.insert(path.clone());
@@ -478,15 +543,18 @@ impl Studio {
                     // A project with no poster - nothing on it, or nothing
                     // but black - keeps the film mark; see `poster_frame`.
                     let made = media::poster_frame(&path).is_ok();
-                    let length = media::timeline_seconds(&path);
-                    (path, made.then_some(cached), length)
+                    let facts = ProjectFacts {
+                        seconds: media::timeline_seconds(&path),
+                        bytes: media::folder_bytes(std::path::Path::new(&path)),
+                    };
+                    (path, made.then_some(cached), facts)
                 },
-                |studio, _, _, (path, cached, length)| {
+                |studio, _, _, (path, cached, facts)| {
                     studio.posters_pending.remove(&path);
                     if let Some(poster) = cached.and_then(|cached| image_at(&cached)) {
                         studio.posters.insert(path.clone(), poster);
                     }
-                    studio.lengths.insert(path, length);
+                    studio.cards.insert(path, facts);
                 },
             );
         }
@@ -512,6 +580,10 @@ impl Studio {
                 let mut pane = std::mem::take(&mut self.settings);
                 pane.update(msg, self);
                 self.settings = pane;
+                // What the Transcript page was waiting for may be here.
+                if self.transcript.waits() {
+                    self.follow_transcript();
+                }
             }
             crate::panes::Msg::Captions(msg) => {
                 let mut pane = std::mem::take(&mut self.captions);
@@ -522,6 +594,7 @@ impl Studio {
                 let mut pane = std::mem::take(&mut self.speech);
                 pane.update(msg, self);
                 self.speech = pane;
+                self.speech_to_dock();
             }
             crate::panes::Msg::Voiceover(msg) => {
                 let mut pane = std::mem::take(&mut self.voiceover);
@@ -532,6 +605,16 @@ impl Studio {
                 let mut pane = std::mem::take(&mut self.sounds);
                 pane.update(msg, self);
                 self.sounds = pane;
+            }
+            crate::panes::Msg::Transcript(msg) => {
+                let mut pane = std::mem::take(&mut self.transcript);
+                pane.update(msg, self);
+                self.transcript = pane;
+            }
+            crate::panes::Msg::Account(msg) => {
+                let mut pane = std::mem::take(&mut self.account);
+                pane.update(msg, self);
+                self.account = pane;
             }
             crate::panes::Msg::Relink(msg) => {
                 let mut pane = std::mem::take(&mut self.relink);
@@ -574,64 +657,173 @@ impl Studio {
     }
 }
 
+/// A look for lost media on its way: the project epoch it was made in,
+/// and whether the window came back again while it ran, which asks for
+/// one more look once it lands. See [`Studio::look_for_lost_media`].
+pub(super) struct LostLook {
+    epoch: u64,
+    again: bool,
+}
+
+fn next_template_project_name(template_name: &str, location: &str) -> String {
+    let mut suffix = 1u32;
+    loop {
+        let name = if suffix == 1 {
+            template_name.to_owned()
+        } else {
+            format!("{template_name} {suffix}")
+        };
+        if !std::path::Path::new(location)
+            .join(projects::folder_name(&name))
+            .exists()
+        {
+            return name;
+        }
+        suffix += 1;
+    }
+}
+
+fn choose_template_slots(
+    info: concat_host::templates::TemplateInfo,
+    location: String,
+    name: String,
+    index: usize,
+    fills: Vec<concat_host::templates::SlotFill>,
+) {
+    let Some(slot) = info.slots.get(index).cloned() else {
+        let template_path = info.path;
+        let saved_location = location.clone();
+        spawn_long(
+            move || templates::instantiate(&template_path, &location, &name, fills),
+            move |studio, _, _, result| match result {
+                Ok(project) => {
+                    let made = std::path::PathBuf::from(&project.path);
+                    match studio.open_project(project) {
+                        Ok(()) => {
+                            studio.start.location = saved_location;
+                            // Remembered as the sheet's Create remembers:
+                            // the absolute folder the project went in.
+                            if studio.prefs.remember_project_folder(&made) {
+                                studio.prefs.save(&studio.host.dirs);
+                            }
+                        }
+                        Err(error) => studio.notify(&error, true),
+                    }
+                }
+                Err(error) => studio.notify(&error, true),
+            },
+        );
+        return;
+    };
+
+    let title = tf("studio.chooseTemplateSlot", &[&slot.name]);
+    crate::host::pick_files_then(title, None, move |studio, _, _, paths| {
+        // A dialog closed without a file ends the new project quietly.
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() > 1 {
+            studio.notify(&t("studio.chooseOneTemplateFile"), true);
+            return;
+        }
+        let file = paths[0].to_string_lossy().into_owned();
+        spawn(
+            move || {
+                let summary = media::probe(&file)?;
+                if summary.kind != slot.kind {
+                    return Err(tf("studio.templateSlotWrongKind", &[&slot.name]));
+                }
+                let media_id = slot
+                    .media_id
+                    .parse::<MediaId>()
+                    .map_err(|error| format!("invalid template slot id: {error}"))?;
+                Ok(concat_host::templates::SlotFill {
+                    media_id,
+                    item: summary.to_new_media(),
+                })
+            },
+            move |studio, _, _, result| match result {
+                Ok(fill) => {
+                    let mut fills = fills;
+                    fills.push(fill);
+                    choose_template_slots(info, location, name, index + 1, fills);
+                }
+                Err(error) => studio.notify(&error, true),
+            },
+        );
+    });
+}
+
 /// What the person is told when part of the project opened cannot be shown,
 /// or None when all of it can.
-pub(super) fn unread_notice(unread: concat_project::UnreadSummary) -> Option<String> {
-    let what: Vec<String> = [
-        match unread.clips {
-            0 => None,
-            1 => Some(t("studio.unreadClipOne")),
-            n => Some(tf("studio.unreadClipsMany", &[&n.to_string()])),
-        },
-        match unread.media {
-            0 => None,
-            1 => Some(t("studio.unreadMediaOne")),
-            n => Some(tf("studio.unreadMediaMany", &[&n.to_string()])),
-        },
-        match unread.timelines {
-            0 => None,
-            1 => Some(t("studio.unreadTimelineOne")),
-            n => Some(tf("studio.unreadTimelinesMany", &[&n.to_string()])),
-        },
-        match unread.parts {
-            0 => None,
-            1 => Some(t("studio.unreadPartOne")),
-            n => Some(tf("studio.unreadPartsMany", &[&n.to_string()])),
-        },
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!what.is_empty()).then(|| tf("studio.unreadKept", &[&what.join(", ")]))
+/// The open's notes are the document's own words - what it set aside or
+/// put right, and where - said in full in the notice, each once.
+pub(super) fn unread_notice(notes: &[concat_doc::file::Note]) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    for note in notes {
+        let line = note.to_string();
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    }
+    (!said.is_empty()).then(|| tf("studio.unreadKept", &[&said.join("; ")]))
+}
+
+/// What the person is told when the project opened was made with an
+/// earlier Concat: that it is one of this Concat's now, that its original
+/// file is kept in the project folder, and how many parts came over only
+/// approximately. The log lists each of those.
+pub(super) fn earlier_notice(notes: &[concat_doc::file::Note]) -> String {
+    match notes.len() {
+        0 => t("studio.earlierProject"),
+        1 => t("studio.earlierProjectOne"),
+        n => tf("studio.earlierProjectMany", &[&n.to_string()]),
+    }
 }
 
 /// The Details panel's short count of what the project holds and cannot
 /// show, or empty when it shows everything.
-pub(super) fn unread_count(unread: concat_project::UnreadSummary) -> String {
-    let what: Vec<String> = [
-        match unread.clips {
-            0 => None,
-            1 => Some(t("configPane.notShownClipOne")),
-            n => Some(tf("configPane.notShownClipsMany", &[&n.to_string()])),
-        },
-        match unread.media {
-            0 => None,
-            1 => Some(t("configPane.notShownMediaOne")),
-            n => Some(tf("configPane.notShownMediaMany", &[&n.to_string()])),
-        },
-        match unread.timelines {
-            0 => None,
-            1 => Some(t("configPane.notShownTimelineOne")),
-            n => Some(tf("configPane.notShownTimelinesMany", &[&n.to_string()])),
-        },
-        match unread.parts {
-            0 => None,
-            1 => Some(t("configPane.notShownPartOne")),
-            n => Some(tf("configPane.notShownPartsMany", &[&n.to_string()])),
-        },
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    what.join(", ")
+pub(super) fn unread_count(notes: &[concat_doc::file::Note]) -> String {
+    match notes.len() {
+        0 => String::new(),
+        1 => t("configPane.notShownPartOne"),
+        n => tf("configPane.notShownPartsMany", &[&n.to_string()]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{earlier_notice, unread_count, unread_notice};
+    use concat_doc::file::Note;
+
+    #[test]
+    fn a_project_of_an_earlier_concat_says_how_many_parts_came_over_approximately() {
+        let note = Note {
+            place: "clip \"a.mov\"".to_owned(),
+            what: "its speed curve is approximated".to_owned(),
+        };
+        let none = earlier_notice(&[]);
+        let one = earlier_notice(std::slice::from_ref(&note));
+        let three = earlier_notice(&[note.clone(), note.clone(), note]);
+        assert!(!none.is_empty());
+        assert!(none != one && one != three);
+        assert!(three.contains('3'), "{three}");
+    }
+
+    #[test]
+    fn a_project_that_opened_whole_says_nothing() {
+        assert_eq!(unread_notice(&[]), None);
+        assert_eq!(unread_count(&[]), "");
+    }
+
+    #[test]
+    fn each_note_is_said_once() {
+        let note = Note {
+            place: "item c12".to_owned(),
+            what: "an effect this build cannot read is kept".to_owned(),
+        };
+        let notice = unread_notice(&[note.clone(), note.clone()]).expect("a notice");
+        assert_eq!(notice.matches("item c12").count(), 1);
+        assert!(!unread_count(&[note]).is_empty());
+    }
 }

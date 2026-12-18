@@ -289,7 +289,7 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
     );
 
     agent.tool("project_save", json!({ "path": path }));
-    let saved = std::fs::read_to_string(Path::new(&path).join("concat.json")).expect("saved");
+    let saved = std::fs::read_to_string(Path::new(&path).join("project.concat")).expect("saved");
     assert!(saved.contains("Hello, agent"));
 
     let output = home.join("agent.mp4").to_string_lossy().into_owned();
@@ -391,6 +391,26 @@ fn a_modern_client_discovers_and_is_told_which_versions_are_spoken() {
 }
 
 #[test]
+fn a_line_that_is_not_text_is_answered_and_the_session_goes_on_to_a_clean_end() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let mut agent = Agent::spawn(scratch.path(), "headless", &[]);
+    agent
+        .input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"caf\xe9\"}\n")
+        .expect("writes");
+    let refused = agent.line();
+    assert_eq!(refused["error"]["code"], -32700, "{refused}");
+    assert_eq!(refused["id"], Value::Null);
+    let (_, pong) = agent.ask("ping", json!({}));
+    assert_eq!(pong["result"], json!({}));
+    // A bad line last, then the end of the input: answered, and the
+    // server still ends as a finished session does.
+    agent.input.write_all(b"\xc3\n").expect("writes");
+    assert_eq!(agent.line()["error"]["code"], -32700);
+    agent.end();
+}
+
+#[test]
 fn through_a_running_server_the_agent_shares_its_api() {
     use concat_api::{Api, AppDirs};
     let scratch = tempfile::tempdir().expect("scratch");
@@ -414,7 +434,7 @@ fn through_a_running_server_the_agent_shares_its_api() {
         "window",
         &[
             ("CONCAT_API_ADDRESS", address.clone()),
-            ("CONCAT_API_TOKEN", server.token().to_owned()),
+            ("CONCAT_API_TOKEN", server.token()),
         ],
     );
     let version = agent.tool("concat_version", json!({}));
@@ -428,7 +448,7 @@ fn through_a_running_server_the_agent_shares_its_api() {
     // caller of that server sees it.
     let mut other = concat_server::client::Client::connect(
         server.json_addr().expect("listening"),
-        server.token(),
+        &server.token(),
         Duration::from_secs(5),
     )
     .expect("in");

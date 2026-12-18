@@ -73,7 +73,11 @@ fn info_for(root: &Path) -> ProjectInfo {
 }
 
 fn track_count(session: &Session) -> usize {
-    session.project().active().tracks.len()
+    session.document().lanes.len()
+}
+
+fn add() -> concat_doc::commands::Command {
+    concat_doc::commands::Command::AddTrack { bottom: false }
 }
 
 // ── the write ──
@@ -398,13 +402,16 @@ fn a_capture_is_a_value_that_later_edits_do_not_reach() {
     .expect("creates");
     let mut session = Session::open_info(&info).expect("opens");
     let before = track_count(&session);
-    let (path, captured) = session.prepare_save(None);
-    session
-        .apply(concat_project::Command::AddTrack { bottom: false })
-        .expect("adds a track");
-    assert_ne!(session.prepare_save(None).1, captured);
+    let captured = session.prepare_save(None);
+    session.apply(&add()).expect("adds a track");
+    assert!(
+        !session
+            .prepare_save(None)
+            .document
+            .same_content(&captured.document)
+    );
 
-    projects::save(&path, &captured).expect("writes the capture");
+    crate::session::write_save(&captured).expect("writes the capture");
     let reopened = Session::open_info(&info).expect("reopens");
     assert_eq!(track_count(&reopened), before);
 }
@@ -423,33 +430,48 @@ fn autosaves_queued_before_a_close_never_land_after_it() {
     )
     .expect("creates");
     let mut session = Session::open_info(&info).expect("opens");
-    let add = || concat_project::Command::AddTrack { bottom: false };
 
     // Two autosaves are captured, each before another edit, and wait on a
     // worker that is slow to start.
-    let (path, first) = session.prepare_save(None);
-    let first_ticket = projects::ticket();
-    session.apply(add()).expect("an edit");
-    let (_, second) = session.prepare_save(None);
-    let second_ticket = projects::ticket();
-    session.apply(add()).expect("another edit");
+    let first = session.prepare_save(None);
+    session.apply(&add()).expect("an edit");
+    let second = session.prepare_save(None);
+    session.apply(&add()).expect("another edit");
     let edited = track_count(&session);
+    let write = |pending: &crate::session::PendingSave| {
+        projects::save_document_ordered(
+            &pending.folder,
+            &crate::session::document_path(&pending.folder),
+            &pending.name,
+            &pending.frame,
+            &pending.document,
+            pending.ticket,
+        )
+    };
 
     let (go, wait) = mpsc::channel::<()>();
     let worker = {
-        let path = path.clone();
         std::thread::spawn(move || {
             wait.recv().expect("released");
-            let a = projects::save_ordered(&path, &second, second_ticket);
-            let b = projects::save_ordered(&path, &first, first_ticket);
+            let write = |pending: &crate::session::PendingSave| {
+                projects::save_document_ordered(
+                    &pending.folder,
+                    &crate::session::document_path(&pending.folder),
+                    &pending.name,
+                    &pending.frame,
+                    &pending.document,
+                    pending.ticket,
+                )
+            };
+            let a = write(&second);
+            let b = write(&first);
             (a, b)
         })
     };
 
     // The close captures last and writes at once.
-    let (_, closing) = session.prepare_save(None);
-    let closing_ticket = projects::ticket();
-    let closed = projects::save_ordered(&path, &closing, closing_ticket);
+    let closing = session.prepare_save(None);
+    let closed = write(&closing);
     go.send(()).expect("releases the worker");
     let (late_second, late_first) = worker.join().expect("the worker ends");
 
@@ -554,7 +576,7 @@ fn opening_never_mistakes_a_broken_manifest_for_an_empty_project() {
     )
     .expect("creates");
     let session = Session::open_info(&fresh).expect("a settings-only project opens");
-    assert!(session.project().active().clips.is_empty());
+    assert!(session.document().items.is_empty());
 }
 
 // ── who holds a folder ──
@@ -604,4 +626,188 @@ fn a_second_taker_is_refused_and_told_who_holds_it() {
         }
         other => panic!("expected a refusal naming the holder, got {other:?}"),
     }
+}
+
+// ── the document and its manifest, as the editor saves them ──
+
+/// What a session's save writes, written as the session writes it.
+fn write_capture(pending: &crate::session::PendingSave) -> Result<Saved, String> {
+    projects::save_document_ordered(
+        &pending.folder,
+        &crate::session::document_path(&pending.folder),
+        &pending.name,
+        &pending.frame,
+        &pending.document,
+        pending.ticket,
+    )
+}
+
+fn made_project(scratch: &tempfile::TempDir, name: &str) -> ProjectInfo {
+    projects::create(
+        &text(scratch.path()),
+        name,
+        1280,
+        720,
+        25,
+        1,
+        [0, 0, 0, 255],
+    )
+    .expect("creates")
+}
+
+fn no_temporary_in(folder: &Path) -> bool {
+    names(folder).iter().all(|name| !name.contains(".saving"))
+}
+
+#[test]
+fn a_save_whose_manifest_cannot_be_written_fails_and_a_later_save_lands() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let info = made_project(&scratch, "Blocked");
+    let root = PathBuf::from(&info.path);
+    let mut session = Session::open_info(&info).expect("opens");
+    let older = session.prepare_save(None);
+    session.apply(&add()).expect("an edit");
+    let edited = track_count(&session);
+    let blocked = session.prepare_save(None);
+
+    // The manifest's place is taken by a folder, so the save cannot end.
+    let manifest = root.join("concat.json");
+    std::fs::remove_file(&manifest).expect("the manifest goes");
+    std::fs::create_dir(&manifest).expect("a folder in its place");
+    std::fs::write(manifest.join("keep"), b"mine").expect("something in it");
+    assert!(
+        write_capture(&blocked).is_err(),
+        "a save that cannot finish is a failure"
+    );
+    assert_eq!(
+        std::fs::read(manifest.join("keep")).expect("still there"),
+        b"mine",
+        "what stood in the way is left alone"
+    );
+    assert!(no_temporary_in(&root), "no temporary is left behind");
+    std::fs::remove_dir_all(&manifest).expect("the block goes");
+
+    // Whether a capture older than the failed one is written or skipped,
+    // it is not a failure.
+    assert!(write_capture(&older).is_ok());
+    // A save made after the failure lands the edit, manifest and all.
+    session.save(None).expect("the next save lands");
+    assert!(manifest.is_file(), "the manifest is back");
+    assert!(no_temporary_in(&root), "no temporary is left behind");
+    drop(session);
+    let reopened = Session::open_info(&info).expect("reopens");
+    assert_eq!(track_count(&reopened), edited);
+}
+
+#[test]
+fn the_manifest_is_rewritten_only_when_what_it_says_changes() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let info = made_project(&scratch, "Steady");
+    let root = PathBuf::from(&info.path);
+    let manifest = root.join("concat.json");
+    let as_made = std::fs::read(&manifest).expect("the manifest create wrote");
+
+    let mut session = Session::open_info(&info).expect("opens");
+    session.save(None).expect("saves");
+    session.apply(&add()).expect("an edit");
+    session.save(None).expect("saves again");
+    assert_eq!(
+        std::fs::read(&manifest).expect("reads"),
+        as_made,
+        "the name and the frame did not change, so neither did the manifest"
+    );
+    assert_eq!(
+        names(&root),
+        BTreeSet::from([
+            "concat.json".to_owned(),
+            "project.concat".to_owned(),
+            "project.concat.prev".to_owned(),
+        ]),
+        "the document, the one before it, the manifest, and nothing else"
+    );
+
+    session
+        .save(Some("Renamed"))
+        .expect("saves under a new name");
+    assert_eq!(
+        projects::open(&info.path).expect("reads the manifest").name,
+        "Renamed"
+    );
+    assert!(no_temporary_in(&root), "no temporary is left behind");
+}
+
+#[test]
+fn the_small_files_beside_a_project_are_written_whole_with_no_temporary_left() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let config = scratch.path().join("config");
+    let root = film(&scratch);
+
+    projects::remember(&config, &info_for(&root)).expect("remembers");
+    projects::remember(&config, &info_for(&root)).expect("remembers again");
+    assert_eq!(
+        names(&config),
+        BTreeSet::from(["recents.json".to_owned(), "recents.lock".to_owned()])
+    );
+
+    let kept =
+        projects::keep_earlier_copy(&text(&root), b"{\"older\":true}").expect("keeps a copy");
+    assert_eq!(std::fs::read(&kept).expect("reads"), b"{\"older\":true}");
+    assert_eq!(
+        names(&root),
+        BTreeSet::from(["concat.earlier.json".to_owned()])
+    );
+}
+
+#[test]
+fn a_project_under_the_older_manifest_name_keeps_that_name_when_saved() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = film(&scratch);
+    let older = json!({
+        "wolfcut": "0.1.0",
+        "name": "Probe",
+        "video": { "width": 1280, "height": 720, "rateNum": 25, "rateDen": 1 },
+    });
+    std::fs::write(
+        root.join("wolfcut.json"),
+        serde_json::to_vec(&older).expect("encodes"),
+    )
+    .expect("an older project with settings only");
+
+    let mut session = Session::open_info(&info_for(&root)).expect("opens");
+    session.apply(&add()).expect("an edit");
+    session.save(None).expect("saves");
+
+    assert_eq!(
+        names(&root),
+        BTreeSet::from(["project.concat".to_owned(), "wolfcut.json".to_owned()]),
+        "no second manifest appears beside the older one"
+    );
+    assert_eq!(
+        projects::open(&text(&root))
+            .expect("reads the manifest")
+            .name,
+        "Probe"
+    );
+}
+
+#[test]
+fn a_project_folder_that_vanished_is_made_again_by_the_next_save() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let info = made_project(&scratch, "Gone");
+    let root = PathBuf::from(&info.path);
+    let mut session = Session::open_info(&info).expect("opens");
+    session.apply(&add()).expect("an edit");
+    let edited = track_count(&session);
+
+    std::fs::remove_dir_all(&root).expect("the folder goes");
+    session
+        .save(None)
+        .expect("saves into the folder made again");
+    assert_eq!(
+        names(&root),
+        BTreeSet::from(["concat.json".to_owned(), "project.concat".to_owned()])
+    );
+    drop(session);
+    let reopened = Session::open_info(&info).expect("reopens");
+    assert_eq!(track_count(&reopened), edited);
 }

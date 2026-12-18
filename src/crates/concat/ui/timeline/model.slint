@@ -53,8 +53,7 @@ export struct TimelineTabData {
 export enum TrackSize { auto, small, medium, large }
 
 /// One lane. Deliberately untyped: any media goes on any track, which is why
-/// every lane carries both a visibility and a mute switch rather than one or
-/// the other.
+/// visibility and mute are separate switches rather than one or the other.
 export struct TrackData {
     id: string,
     visible: bool,
@@ -71,6 +70,11 @@ export struct TrackData {
     /// nothing can be dropped onto it. A lane you can see and hear and still
     /// knock sideways by accident is the one every editor locks.
     locked: bool,
+    /// Whether the visibility eye is active. False only on a visible lane
+    /// that holds nothing but audio or sound layers: the button stays in
+    /// the header (so columns do not shift) but is dimmed. Empty lanes,
+    /// hidden lanes, and any lane with picture keep it enabled.
+    shows-eye: bool,
 }
 
 /// A media item's filmstrip and the window of it one clip shows.
@@ -399,8 +403,13 @@ export struct SelectedClipData {
     /// how many clips the panel writes to: one, or every selected title
     /// when several are selected together, shown by the first's values
     batch: int,
-    /// Only the volume control is available for this selection.
-    batch-volume: bool,
+    /// clips of different kinds that all carry sound, selected together:
+    /// only their level applies, so the panel is the level and the
+    /// treatments alone
+    level-only: bool,
+    /// For several sound clips selected together, each treatment across
+    /// them: 0 none has it, 1 all do, 2 some do. Empty for anything else.
+    treatments: [int],
     /// The clip makes sound: a sound clip, or a video whose file carries
     /// an audio stream. A silent video has no Audio tab.
     has-sound: bool,
@@ -624,6 +633,8 @@ export struct SelectedClipData {
     styling-words: bool,
     /// Those words wear a look of their own somewhere, which Reset clears.
     words-styled: bool,
+    /// How the whole title is cased: 0 as typed, 1 upper, 2 lower, 3
+    /// sentence.
     text-case: int,
     fill: color,
     fill-hex: string,
@@ -700,6 +711,20 @@ export struct StageItemData {
     mask-ry: float,
     mask-fx: float,
     mask-fy: float,
+    /// The picture can be cropped on the monitor - a video or a still,
+    /// selected on its own - and is being cropped now: its grips trim, and
+    /// the whole of its source is outlined around it.
+    croppable: bool,
+    cropping: bool,
+    /// The whole source's box, as `cx`, `cy`, `w` and `h` are the
+    /// picture's: what there is beyond each edge of the crop.
+    whole-cx: float,
+    whole-cy: float,
+    whole-w: float,
+    whole-h: float,
+    /// How many of the source's pixels the crop keeps, across and down.
+    kept-w: int,
+    kept-h: int,
 }
 
 /// One snap guide across the stage while a picture is dragged: the line the
