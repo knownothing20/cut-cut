@@ -2,7 +2,11 @@
 
 本仓库用于 cut-cut 的后续开发。当前基于 [jub0t/Concat 主线 89a88f7b](https://github.com/jub0t/Concat/commit/89a88f7bdb19fda43c32f4790b79d505e9cad68c)，保留上游提交历史、许可证和第三方声明。以下下载、赞助和社区链接均指向上游项目。
 
-Windows 从 `Concat-Dev.cmd` 启动。源码与本机 `vendor/current/source.txt` 记录的基线匹配时使用该目录的开发构建，改动源码后通过 Cargo quick 编译。首次打开旧工程会转换格式，请先在副本上核对时间线。新版工程需一起保留 `concat.json` 和 `project.concat`。
+Windows 桌面快捷方式直接打开 `vendor/current/concat.exe`。`Concat-Dev.cmd` 默认也只启动已安装的版本。修改源码不会触发自动编译。
+
+在 Windows 上开发时，默认用 GitHub Actions 打包。将待构建的源码同步到自己的 `origin/main` 后，用 `Concat-Dev.cmd -CloudBuild -Check` 预检，再用 `Concat-Dev.cmd -CloudBuild` 在 `build/windows-x64` 分支触发 Windows x64 构建。命令只提交构建任务。核对运行编号、实际检出的提交和便携包的 SHA-256，验证启动、工程副本与导出后再替换 `vendor/current`。需要本机调试时显式使用 `Concat-Dev.cmd -FromSource`。
+
+首次打开旧工程会转换格式，请先在副本上核对时间线。新版工程需一起保留 `concat.json` 和 `project.concat`。
 
 <p align="center">
   <img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/concat-mark-dark.png" alt="Concat" width="100" />

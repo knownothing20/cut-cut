@@ -1,25 +1,43 @@
-param([switch]$Check, [switch]$BuildOnly, [switch]$Verify, [switch]$FromSource)
+param([switch]$Check, [switch]$BuildOnly, [switch]$Verify, [switch]$FromSource, [switch]$CloudBuild)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
-$release = '89a88f7bdb19fda43c32f4790b79d505e9cad68c'
 $installed = Join-Path $PSScriptRoot 'vendor\current'
-$head = git rev-parse HEAD
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read the local checkout.' }
-$inputs = @('src', 'assets', 'models', 'scripts', 'android-native')
-git diff --quiet $release -- @inputs
-$diff = $LASTEXITCODE
-if ($diff -gt 1) { throw 'Cannot compare the checkout to the packaged release.' }
-$changes = git ls-files --others --exclude-standard -- @inputs
-if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect local changes.' }
-$useRelease = !$FromSource -and $diff -eq 0 -and !$changes -and
-    (Test-Path -LiteralPath "$installed\concat.exe") -and
-    (Test-Path -LiteralPath "$installed\source.txt") -and
-    ((Get-Content -LiteralPath "$installed\source.txt" -Raw).Trim() -eq $release)
-if ($useRelease) {
+if ($CloudBuild) {
+    if ($FromSource -or $BuildOnly -or $Verify) { throw 'Use -CloudBuild alone or with -Check.' }
+    # Only the dedicated workflow branch is Windows-only. Its checkout input
+    # must be a full commit on our own main, never the workflow branch itself.
+    $repo = 'knownothing20/cut-cut'
+    $branch = 'build/windows-x64'
+    $origin = git remote get-url origin
+    if ($LASTEXITCODE -ne 0 -or $origin -notin @("https://github.com/$repo.git", "https://github.com/$repo", "git@github.com:$repo.git")) {
+        throw 'Unexpected origin. No workflow was started.'
+    }
+    $head = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify the source commit.' }
+    $inputs = @('src', 'assets', 'models', 'scripts', 'android-native')
+    $changes = git status --porcelain --untracked-files=no -- @inputs
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Commit tracked build inputs before building.' }
+    $newInputs = git ls-files --others --exclude-standard -- @inputs
+    if ($LASTEXITCODE -ne 0 -or $newInputs) { throw 'Review untracked build inputs first.' }
+    $refs = gh api "repos/$repo/git/matching-refs/heads/" --jq '.[] | [.object.sha,.ref] | @tsv'
+    if ($LASTEXITCODE -ne 0 -or $refs -notcontains "$head`trefs/heads/main") {
+        throw 'HEAD must match origin/main. No push or build was attempted.'
+    }
+    $workflow = 'ca464e7ca82a11848caa2f5d786110dcbcd6cf85'
+    if ($refs -notcontains "$workflow`trefs/heads/$branch") { throw 'Review the changed Windows workflow before dispatch.' }
+    Write-Host "GitHub Actions: $repo, $branch, Windows x64, source $head"
+    if ($Check) { exit 0 }
+    gh workflow run build-app.yml --repo $repo --ref $branch -f "ref=$head"
+    if ($LASTEXITCODE -ne 0) { throw 'Check Actions for an existing run before retrying.' }
+    exit 0
+}
+if ($BuildOnly -and !$FromSource) { throw 'Use -CloudBuild for GitHub Actions or -FromSource -BuildOnly for a local build.' }
+if (!$FromSource) {
     $exe = Join-Path $installed 'concat.exe'
-    Write-Host "cut-cut (matches $release): $exe"
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Install the verified Windows build under vendor\current first.' }
+    Write-Host "Installed cut-cut: $exe"
 } else {
-    Write-Host "Local source build (Cargo quick profile): $head"
+    Write-Host 'Explicit local source build (Cargo quick profile)'
     if (!$Check) {
         $vc = Join-Path $PSScriptRoot 'vendor\dev\msvc\VC\Tools\MSVC\14.44.35207'
         if (!(Test-Path "$vc\bin\Hostx64\x64\link.exe") -or !(Test-Path "$vc\lib\x64\msvcprt.lib")) {
